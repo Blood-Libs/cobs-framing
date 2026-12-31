@@ -1,0 +1,514 @@
+/// Comprehensive unit test suite for COBS (Cheshire & Baker 1999) and `cobs 0.5.1` parity.
+namespace cobs_framing
+
+priv fn assert_cobs_pair(source: [u8], expected: [u8]) fails { FramingError } {
+    let enc_buf: [u8; 600] = [0x80u8; 600]
+    let dec_buf: [u8; 600] = [0x80u8; 600]
+
+    let enc_len: u64 = encode(source, mut enc_buf)?
+    assert enc_len == expected.len()
+    assert std.bytes.eq(enc_buf[0u64..enc_len], expected)
+
+    // Verify no 0x00 sentinel appears in encoded output
+    assert std.bytes.find_byte(enc_buf[0u64..enc_len], 0u64, enc_len, 0u8) == enc_len
+
+    // Decode without trailing sentinel
+    let rep1: DecodeReport = decode(enc_buf[0u64..enc_len], mut dec_buf)?
+    assert rep1.frame_size() == source.len()
+    assert rep1.parsed_size() == enc_len
+    assert std.bytes.eq(dec_buf[0u64..rep1.frame_size], source)
+
+    // Decode with trailing 0x00 sentinel
+    enc_buf[enc_len] = 0x00u8
+    let rep2: DecodeReport = decode(enc_buf[0u64..enc_len + 1u64], mut dec_buf)?
+    assert rep2.frame_size() == source.len()
+    assert rep2.parsed_size() == enc_len + 1u64
+    assert std.bytes.eq(dec_buf[0u64..rep2.frame_size], source)
+
+    // In-place decode report
+    let ip_buf: [u8; 600] = [0u8; 600]
+    let _ = std.slice.copy_bytes(mut ip_buf[0u64..enc_len], expected)
+    let rep_ip: DecodeReport = decode_in_place_report(mut ip_buf[0u64..enc_len])?
+    assert rep_ip.frame_size() == source.len()
+    assert rep_ip.parsed_size() == enc_len
+    assert std.bytes.eq(ip_buf[0u64..rep_ip.frame_size], source)
+
+    // Vec helpers
+    let ev: Vec<u8> = encode_vec(source)
+    assert std.bytes.eq(ev.view_of(), expected)
+    let dv: Vec<u8> = decode_vec(ev.view_of())?
+    assert std.bytes.eq(dv.view_of(), source)
+}
+
+test "cobs_max_encoding_overhead_and_length" {
+    assert max_encoding_overhead(0u64) == 1u64
+    assert max_encoding_overhead(1u64) == 1u64
+    assert max_encoding_overhead(253u64) == 1u64
+    assert max_encoding_overhead(254u64) == 1u64
+    assert max_encoding_overhead(255u64) == 2u64
+    assert max_encoding_overhead(508u64) == 2u64
+    assert max_encoding_overhead(509u64) == 3u64
+
+    assert max_encoding_length(0u64) == 1u64
+    assert max_encoding_length(5u64) == 6u64
+    assert max_encoding_length(253u64) == 254u64
+    assert max_encoding_length(254u64) == 255u64
+    assert max_encoding_length(255u64) == 257u64
+    assert max_encoding_length(254u64 * 2u64) == 255u64 * 2u64
+    assert max_encoding_length(254u64 * 2u64 + 1u64) == 256u64 * 2u64
+}
+
+test "cobs_cheshire_baker_wikipedia_ex_1_to_5" {
+    assert_cobs_pair([], [0x01u8])?
+    assert_cobs_pair([0x00u8], [0x01u8, 0x01u8])?
+    assert_cobs_pair([0x00u8, 0x00u8], [0x01u8, 0x01u8, 0x01u8])?
+    assert_cobs_pair([0x00u8, 0x11u8, 0x00u8], [0x01u8, 0x02u8, 0x11u8, 0x01u8])?
+    assert_cobs_pair([0x11u8, 0x22u8, 0x00u8, 0x33u8], [0x03u8, 0x11u8, 0x22u8, 0x02u8, 0x33u8])?
+    assert_cobs_pair([0x11u8, 0x22u8, 0x33u8, 0x44u8], [0x05u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+    assert_cobs_pair([0x11u8, 0x00u8, 0x00u8, 0x00u8], [0x02u8, 0x11u8, 0x01u8, 0x01u8, 0x01u8])?
+}
+
+test "cobs_wikipedia_ex_6_254_nonzero" {
+    let src: Vec<u8> = Vec.with_capacity(254u64)
+    let exp: Vec<u8> = Vec.with_capacity(255u64)
+    exp.push(0xFFu8)
+    let i: u64 = 1u64
+    while i <= 254u64 {
+        src.push(i.to_u8())
+        exp.push(i.to_u8())
+        i += 1u64
+    }
+    assert_cobs_pair(src.view_of(), exp.view_of())?
+}
+
+test "cobs_wikipedia_ex_7_zero_plus_254" {
+    let src: Vec<u8> = Vec.with_capacity(255u64)
+    let exp: Vec<u8> = Vec.with_capacity(256u64)
+    exp.push(0x01u8)
+    exp.push(0xFFu8)
+    let i: u64 = 0u64
+    while i <= 254u64 {
+        src.push(i.to_u8())
+        if i >= 1u64 {
+            exp.push(i.to_u8())
+        }
+        i += 1u64
+    }
+    assert_cobs_pair(src.view_of(), exp.view_of())?
+}
+
+test "cobs_wikipedia_ex_8_255_nonzero" {
+    let src: Vec<u8> = Vec.with_capacity(255u64)
+    let exp: Vec<u8> = Vec.with_capacity(257u64)
+    exp.push(0xFFu8)
+    let i: u64 = 1u64
+    while i <= 255u64 {
+        src.push(i.to_u8())
+        if i <= 254u64 {
+            exp.push(i.to_u8())
+        }
+        i += 1u64
+    }
+    exp.push(0x02u8)
+    exp.push(0xFFu8)
+    assert_cobs_pair(src.view_of(), exp.view_of())?
+}
+
+test "cobs_wikipedia_ex_9_254_nonzero_trailing_zero" {
+    let src: Vec<u8> = Vec.with_capacity(255u64)
+    let exp: Vec<u8> = Vec.with_capacity(257u64)
+    exp.push(0xFFu8)
+    let i: u64 = 2u64
+    while i <= 255u64 {
+        src.push(i.to_u8())
+        exp.push(i.to_u8())
+        i += 1u64
+    }
+    src.push(0x00u8)
+    exp.push(0x01u8)
+    exp.push(0x01u8)
+    assert_cobs_pair(src.view_of(), exp.view_of())?
+}
+
+test "cobs_wikipedia_ex_10_253_zero_one" {
+    let src: Vec<u8> = Vec.with_capacity(255u64)
+    let exp: Vec<u8> = Vec.with_capacity(256u64)
+    exp.push(0xFEu8)
+    let i: u64 = 3u64
+    while i <= 255u64 {
+        src.push(i.to_u8())
+        exp.push(i.to_u8())
+        i += 1u64
+    }
+    src.push(0x00u8)
+    src.push(0x01u8)
+    exp.push(0x02u8)
+    exp.push(0x01u8)
+    assert_cobs_pair(src.view_of(), exp.view_of())?
+}
+
+test "cobs_upstream_basic_vectors" {
+    assert_cobs_pair([10u8, 11u8, 0u8, 12u8], [3u8, 10u8, 11u8, 2u8, 12u8])?
+    assert_cobs_pair([0u8, 0u8, 1u8, 0u8], [1u8, 1u8, 2u8, 1u8, 1u8])?
+    assert_cobs_pair([255u8, 0u8], [2u8, 255u8, 1u8])?
+    assert_cobs_pair([1u8], [2u8, 1u8])?
+}
+
+test "cobs_issue_15_zero_sentinel_roundtrip" {
+    let src: [u8; 4] = [0x00u8, 0x11u8, 0x00u8, 0x22u8]
+    let enc_buf: [u8; 128] = [0u8; 128]
+    let dec_buf: [u8; 128] = [0xFFu8; 128]
+    let enc_len: u64 = encode_with_sentinel(src, mut enc_buf, 0x00u8)?
+    let dec_len: u64 = decode_with_sentinel(enc_buf[0u64..enc_len], mut dec_buf, 0x00u8)?
+    assert dec_len == 4u64
+    assert std.bytes.eq(dec_buf[0u64..dec_len], src)
+}
+
+test "cobs_issue_19_254_all_ones_report" {
+    let src: [u8; 254] = [1u8; 254]
+    let dest: [u8; 256] = [0u8; 256]
+    let encode_len: u64 = encode(src, mut dest)?
+    assert encode_len == 255u64
+    assert dest[255u64] == 0u8
+
+    let decoded: [u8; 254] = [0u8; 254]
+    let rep: DecodeReport = decode(dest, mut decoded)?
+    assert rep.frame_size() == 254u64
+    assert rep.parsed_size() == 256u64
+    assert std.bytes.eq(decoded, src)
+}
+
+test "cobs_long_zero_free_blocks_508_512_1024" {
+    let sizes: [u64; 4] = [508u64, 509u64, 512u64, 1024u64]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let n: u64 = sizes[si]
+        let src: Vec<u8> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            src.push((1u64 + (i % 255u64)).to_u8())
+            i += 1u64
+        }
+        let enc: Vec<u8> = encode_vec(src.view_of())
+        assert enc.len() == max_encoding_length(n)
+        assert std.bytes.find_byte(enc.view_of(), 0u64, enc.len(), 0u8) == enc.len()
+        assert enc[0u64] == 0xFFu8
+        assert enc[255u64] == 0xFFu8
+        let dec: Vec<u8> = decode_vec(enc.view_of())?
+        assert std.bytes.eq(dec.view_of(), src.view_of())
+        si += 1u64
+    }
+}
+
+test "cobs_all_zeros_blocks_1_to_300" {
+    let sizes: [u64; 5] = [1u64, 2u64, 64u64, 254u64, 300u64]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let n: u64 = sizes[si]
+        let src: Vec<u8> = Vec.filled(n, 0u8)
+        let enc: Vec<u8> = encode_vec(src.view_of())
+        assert enc.len() == n + 1u64
+        let k: u64 = 0u64
+        while k < enc.len() {
+            assert enc[k] == 0x01u8
+            k += 1u64
+        }
+        let dec: Vec<u8> = decode_vec(enc.view_of())?
+        assert std.bytes.eq(dec.view_of(), src.view_of())
+        si += 1u64
+    }
+}
+
+test "cobs_custom_sentinels_0x01_0xaa_0xff" {
+    let sentinels: [u8; 4] = [0x00u8, 0x01u8, 0xAAu8, 0xFFu8]
+    let payload: Vec<u8> = Vec.with_capacity(300u64)
+    let i: u64 = 0u64
+    while i < 300u64 {
+        payload.push(if i % 41u64 == 0u64 { 0u8 } else { ((i * 37u64 + 13u64) & 0xFFu64).to_u8() })
+        i += 1u64
+    }
+    let std_enc: Vec<u8> = encode_vec(payload.view_of())
+
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let sent: u8 = sentinels[si]
+        let enc_buf: [u8; 400] = [0u8; 400]
+        let dec_buf: [u8; 400] = [0x55u8; 400]
+
+        let elen: u64 = encode_with_sentinel(payload.view_of(), mut enc_buf, sent)?
+        assert elen == std_enc.len()
+        // Every encoded byte must equal std_enc[k] ^ sent and never equal sent
+        let k: u64 = 0u64
+        while k < elen {
+            assert enc_buf[k] == (std_enc[k] ^ sent)
+            assert enc_buf[k] != sent
+            k += 1u64
+        }
+
+        let dlen: u64 = decode_with_sentinel(enc_buf[0u64..elen], mut dec_buf, sent)?
+        assert dlen == payload.len()
+        assert std.bytes.eq(dec_buf[0u64..dlen], payload.view_of())
+
+        // In-place custom sentinel decode
+        let ip: Vec<u8> = encode_with_sentinel_vec(payload.view_of(), sent)
+        let ip_len: u64 = decode_in_place_with_sentinel(mut ip.slice_mut(0u64, ip.len()), sent)?
+        assert ip_len == payload.len()
+        assert std.bytes.eq(ip.view_of()[0u64..ip_len], payload.view_of())
+
+        // Vec custom sentinel decode
+        let dv: Vec<u8> = decode_with_sentinel_vec(enc_buf[0u64..elen], sent)?
+        assert std.bytes.eq(dv.view_of(), payload.view_of())
+        si += 1u64
+    }
+}
+
+test "cobs_including_sentinels_framing" {
+    let data: [u8; 4] = [10u8, 11u8, 0u8, 12u8]
+    let expected: [u8; 7] = [0u8, 3u8, 10u8, 11u8, 2u8, 12u8, 0u8]
+    let dst: [u8; 7] = [0x99u8; 7]
+    let n: u64 = encode_including_sentinels(data, mut dst)?
+    assert n == 7u64
+    assert std.bytes.eq(dst, expected)
+
+    let v: Vec<u8> = encode_including_sentinels_vec([1u8, 2u8, 3u8])
+    assert v[0u64] == 0u8
+    assert v[v.len() - 1u64] == 0u8
+    assert std.bytes.eq(decode_vec(v.view_of())?.view_of(), [1u8, 2u8, 3u8])
+    assert std.bytes.eq(decode_vec(v.view_of()[1u64..v.len()])?.view_of(), [1u8, 2u8, 3u8])
+    assert std.bytes.eq(decode_vec(v.view_of()[1u64..v.len() - 1u64])?.view_of(), [1u8, 2u8, 3u8])
+}
+
+test "cobs_decode_errors_empty_malformed_truncated_small_buf" {
+    let dst: [u8; 32] = [0u8; 32]
+    let r_empty: Result<DecodeReport, FramingError> = try decode([], mut dst)
+    assert r_empty == .Err(.EmptyFrame)
+
+    let empty_ip: [u8; 0] = []
+    let r_ip_empty: Result<u64, FramingError> = try decode_in_place(mut empty_ip)
+    assert r_ip_empty == .Err(.EmptyFrame)
+
+    // Matches upstream `decode_malformed`: code 68 with only 7 payload bytes before 0x00
+    let malformed: [u8; 12] = [68u8, 69u8, 65u8, 68u8, 66u8, 69u8, 69u8, 70u8, 0u8, 0u8, 0u8, 0u8]
+    let r_mal: Result<DecodeReport, FramingError> = try decode(malformed, mut dst)
+    assert r_mal == .Err(.InvalidFrame { decoded_bytes: 7u64 })
+
+    // Only zeros is invalid frame
+    let r_zeros: Result<DecodeReport, FramingError> = try decode([0u8, 0u8, 0u8], mut dst)
+    assert r_zeros == .Err(.InvalidFrame { decoded_bytes: 0u64 })
+
+    // Target buffer too small at every length 0..4
+    let encoded: [u8; 5] = [3u8, 10u8, 11u8, 2u8, 12u8]
+    let len: u64 = 0u64
+    while len < 4u64 {
+        let small: Vec<u8> = Vec.filled(len, 0u8)
+        let r: Result<DecodeReport, FramingError> = try decode(encoded, mut small.slice_mut(0u64, len))
+        assert r is .Err(.DestBufTooSmall { .. })
+        len += 1u64
+    }
+}
+
+test "cobs_encode_dest_buf_too_small" {
+    let source: [u8; 4] = [10u8, 11u8, 0u8, 12u8]
+    let len: u64 = 0u64
+    while len < 5u64 {
+        let small: Vec<u8> = Vec.filled(len, 0u8)
+        let r: Result<u64, FramingError> = try encode(source, mut small.slice_mut(0u64, len))
+        assert r is .Err(.DestBufTooSmall { .. })
+        let rs: Result<u64, FramingError> = try encode_with_sentinel(source, mut small.slice_mut(0u64, len), 0xAAu8)
+        assert rs is .Err(.DestBufTooSmall { .. })
+        len += 1u64
+    }
+}
+
+test "cobs_streaming_encoder_chunks_and_254_boundary" {
+    // 255 non-zero bytes pushed as 254 + empty + empty + 1
+    let src: [u8; 255] = [0x42u8; 255]
+    let expected: [u8; 257] = [0u8; 257]
+    let exp_len: u64 = encode(src, mut expected)?
+    assert exp_len == 257u64
+
+    let dst: [u8; 257] = [0xEEu8; 257]
+    let enc: CobsEncoder = CobsEncoder.new()
+    enc.push(src[0u64..254u64], mut dst)?
+    enc.push([], mut dst)?
+    enc.push([], mut dst)?
+    enc.push(src[254u64..255u64], mut dst)?
+    let out_len: u64 = enc.finalize(mut dst)?
+    assert out_len == 257u64
+    assert std.bytes.eq(dst, expected)
+
+    // Fused failure after overflow
+    let tiny: [u8; 4] = [0u8; 4]
+    let enc2: CobsEncoder = CobsEncoder.new()
+    let r1: Result<(), FramingError> = try enc2.push([1u8, 2u8, 3u8, 4u8, 5u8], mut tiny)
+    assert r1 is .Err(.DestBufTooSmall { .. })
+    let r2: Result<(), FramingError> = try enc2.push([], mut tiny)
+    assert r2 is .Err(.DestBufTooSmall { .. })
+    let r3: Result<u64, FramingError> = try enc2.finalize(mut tiny)
+    assert r3 is .Err(.DestBufTooSmall { .. })
+}
+
+test "cobs_streaming_decoder_2_frames_and_recovery" {
+    let data1: [u8] = "hello world"
+    let data2: [u8] = "second"
+    let wire: [u8; 64] = [0u8; 64]
+    wire[0u64] = 0u8
+    let p: u64 = 1u64
+    p += encode(data1, mut wire[p..64u64])?
+    wire[p] = 0u8
+    p += 1u64
+    let first_len: u64 = p
+    wire[p] = 0u8
+    p += 1u64
+    p += encode(data2, mut wire[p..64u64])?
+    wire[p] = 0u8
+    p += 1u64
+    let second_len: u64 = p - first_len
+
+    let out: [u8; 32] = [0u8; 32]
+    let dec: CobsDecoder = CobsDecoder.new()
+    let .Some(rep1) = dec.push(wire[0u64..p], mut out)? else { assert false; return }
+    assert rep1.frame_size() == data1.len()
+    assert rep1.parsed_size() == first_len
+    assert std.bytes.eq(out[0u64..rep1.frame_size], data1)
+
+    let .Some(rep2) = dec.push(wire[rep1.parsed_size..p], mut out)? else { assert false; return }
+    assert rep2.frame_size() == data2.len()
+    assert rep2.parsed_size() == second_len
+    assert std.bytes.eq(out[0u64..rep2.frame_size], data2)
+
+    // Recovery after a truncated/corrupted frame abruptly interrupted by 0x00
+    let broken: [u8; 40] = [0u8; 40]
+    let _ = encode(data1, mut broken[1u64..40u64])?
+    let good_len: u64 = encode(data1, mut broken[6u64..40u64])?
+    broken[0u64] = 0u8
+    broken[5u64] = 0u8
+    broken[5u64 + good_len + 1u64] = 0u8
+    let total: u64 = 5u64 + good_len + 2u64
+
+    dec.reset()
+    let idx: u64 = 0u64
+    while idx < total - 1u64 {
+        if idx == 5u64 {
+            let r: Result<Option<u64>, FramingError> = try dec.feed(broken[idx], mut out)
+            assert r == .Err(.InvalidFrame { decoded_bytes: 3u64 })
+        } else {
+            let r: Option<u64> = dec.feed(broken[idx], mut out)?
+            assert r.is_none()
+        }
+        idx += 1u64
+    }
+    let .Some(final_sz) = dec.feed(broken[total - 1u64], mut out)? else { assert false; return }
+    assert final_sz == data1.len()
+    assert std.bytes.eq(out[0u64..final_sz], data1)
+}
+
+test "cobs_streaming_decoder_continuous_and_owned" {
+    let data: [u8] = "hello world"
+    let frame: Vec<u8> = encode_including_sentinels_vec(data)
+    let owned: CobsDecoderOwned = CobsDecoderOwned.new(32u64)
+
+    let k: u64 = 0u64
+    while k < 10u64 {
+        let .Some(rep) = owned.push(frame.view_of())? else { assert false; return }
+        assert rep.parsed_size() == frame.len()
+        assert rep.frame_size() == data.len()
+        assert std.bytes.eq(owned.frame(), data)
+        assert std.bytes.eq(owned.dest()[0u64..rep.frame_size], data)
+        k += 1u64
+    }
+}
+
+test "cobs_streaming_roundtrip_1_to_320" {
+    let ct: u64 = 1u64
+    while ct <= 320u64 {
+        let src: Vec<u8> = Vec.with_capacity(ct)
+        let x: u64 = ct
+        while x < ct + ct {
+            src.push((x & 0xFFu64).to_u8())
+            x += 1u64
+        }
+        let enc_buf: [u8; 400] = [0u8; 400]
+        let enc: CobsEncoder = CobsEncoder.new()
+        let p: u64 = 0u64
+        while p < ct {
+            let end: u64 = if p + 17u64 < ct { p + 17u64 } else { ct }
+            enc.push(src.view_of()[p..end], mut enc_buf)?
+            p = end
+        }
+        let enc_len: u64 = enc.finalize(mut enc_buf)?
+
+        let dec_buf: [u8; 400] = [0x80u8; 400]
+        let dec: CobsDecoder = CobsDecoder.new()
+        let q: u64 = 0u64
+        while q < enc_len {
+            let end: u64 = if q + 11u64 < enc_len { q + 11u64 } else { enc_len }
+            let r: Option<DecodeReport> = dec.push(enc_buf[q..end], mut dec_buf)?
+            assert r.is_none()
+            q = end
+        }
+        let .Some(dlen) = dec.feed(0x00u8, mut dec_buf)? else { assert false; return }
+        assert dlen == ct
+        assert std.bytes.eq(dec_buf[0u64..dlen], src.view_of())
+        ct += 1u64
+    }
+}
+
+test "cobs_frame_iter_default_and_custom_sentinel" {
+    let p1: [u8] = "alpha"
+    let p2: [u8; 3] = [0x00u8, 0xFFu8, 0x00u8]
+    let p3: [u8; 0] = []
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_byte(0x00u8)
+    stream.push_byte(0x00u8)
+    stream.push_bytes(encode_vec(p1).view_of())
+    stream.push_byte(0x00u8)
+    stream.push_bytes(encode_vec(p2).view_of())
+    stream.push_byte(0x00u8)
+    stream.push_byte(0x00u8)
+    stream.push_bytes(encode_vec(p3).view_of())
+    stream.push_byte(0x00u8)
+
+    let it: CobsFrameIter = CobsFrameIter.new(stream.view_of())
+    let dst: [u8; 64] = [0u8; 64]
+    let .Some(n1) = it.next_decoded(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..n1], p1)
+    let .Some(n2) = it.next_decoded(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..n2], p2)
+    let .Some(n3) = it.next_decoded(mut dst)? else { assert false; return }
+    assert n3 == 0u64
+    assert it.next_decoded(mut dst)?.is_none()
+
+    // Custom sentinel 0xAA stream
+    let s2: std.bytes.Bytes = std.bytes.Bytes.new()
+    s2.push_byte(0xAAu8)
+    s2.push_bytes(encode_with_sentinel_vec(p1, 0xAAu8).view_of())
+    s2.push_byte(0xAAu8)
+    s2.push_bytes(encode_with_sentinel_vec(p2, 0xAAu8).view_of())
+    s2.push_byte(0xAAu8)
+
+    let it2: CobsFrameIter = CobsFrameIter.with_sentinel(s2.view_of(), 0xAAu8)
+    let .Some(m1) = it2.next_decoded(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..m1], p1)
+    let .Some(m2) = it2.next_decoded(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..m2], p2)
+    assert it2.next_decoded(mut dst)?.is_none()
+}
+
+test "cobs_encoder_state_and_decoder_state_direct" {
+    let es: EncoderState = EncoderState.new()
+    assert es.push(0x11u8) == .AddSingle { byte: 0x11u8 }
+    assert es.push(0x00u8) == .ModifyFromStartAndSkip { code_idx: 0u64, code: 2u8 }
+    assert es.push(0x22u8) == .AddSingle { byte: 0x22u8 }
+    let (idx, code): (u64, u8) = es.finalize()
+    assert idx == 2u64 && code == 2u8
+
+    let ds: DecoderState = .Idle
+    assert ds.feed(0x00u8)? == .NoData
+    assert ds.feed(0x02u8)? == .DataStart
+    assert ds.feed(0x11u8)? == .DataContinue { byte: 0x11u8 }
+    assert ds.feed(0x02u8)? == .DataContinue { byte: 0x00u8 }
+    assert ds.feed(0x22u8)? == .DataContinue { byte: 0x22u8 }
+    assert ds.feed(0x00u8)? == .DataComplete
+}

@@ -1,0 +1,132 @@
+# `cobs_framing` — Pure Blood Zero-Alloc COBS, COBS/R, SLIP, HDLC/PPP & KISS Framing Suite
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cobs-framing@v0.1.0 --name cobs_framing` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, SIMD-accelerated, zero-allocation embedded serial packet framing library in pure
+**Blood `v0.0.26`**, providing **100% wire parity with `cobs 0.5.1`** (`jamesmunns/cobs.rs`)
+plus the complete family of classic serial byte-stuffing protocols (**COBS/R**, **SLIP**,
+**HDLC/PPP + CRC-16/X-25**, and **KISS**).
+
+## Protocol Coverage
+
+- **COBS (`cobs.blood`, Cheshire & Baker 1999 — 100% parity with `cobs 0.5.1`):**
+  - Exact size helpers: `max_encoding_overhead`, `max_encoding_length`.
+  - SIMD block codec: `encode`, `encode_with_sentinel`, `encode_including_sentinels`,
+    `decode`, `decode_with_sentinel`, `decode_with_sentinel_report`, `decode_in_place`,
+    `decode_in_place_report`, `decode_in_place_with_sentinel`, plus allocating `*_vec` helpers.
+  - Uses portable SIMD `std.bytes.find_byte`, SIMD 2×32B `std.slice.copy_bytes`, and
+    single-pass fused `std.simd.u8x32` XOR block copy when `sentinel != 0x00`.
+  - Incremental zero-allocation streaming: `EncoderState`, `CobsEncoder`, `DecoderState`,
+    `CobsDecoder`, `CobsDecoderOwned`, and `CobsFrameIter`.
+- **COBS/R (`cobsr.blood`, Reduced COBS — Cheshire / Fortier):**
+  - `encode_r`, `decode_r`, `decode_r_in_place`, `decode_r_in_place_report`, `encode_r_vec`,
+    `decode_r_vec` — folds the final payload byte into the final code byte whenever
+    `last_byte >= code`, saving 1 byte per packet (down to 0-byte overhead).
+- **SLIP (`slip.blood`, RFC 1055):**
+  - `slip_encode`, `slip_encode_double_end`, `slip_decode`, `slip_decode_in_place`,
+    `slip_decode_in_place_report`, `slip_encode_vec`, `slip_decode_vec`, and `SlipFrameIter`
+    (`END=0xC0`, `ESC=0xDB`, `ESC_END=0xDC`, `ESC_ESC=0xDD`).
+- **HDLC / PPP (`hdlc.blood`, RFC 1662):**
+  - `hdlc_encode`, `hdlc_decode`, table-driven CRC-16/X-25 FCS (`0x8408` reflected poly,
+    `0xFFFF` init/final XOR, `0xF0B8` good check residue), `hdlc_encode_with_fcs`,
+    `hdlc_decode_with_fcs` (streaming 2-byte rolling window, zero extra scratch space),
+    `*_vec` helpers, and `HdlcFrameIter` (`FLAG=0x7E`, `ESC=0x7D`, `XOR=0x20`).
+- **KISS (`kiss.blood`, Amateur Radio / AX.25 TNC):**
+  - `KissHeader` (4-bit TNC port + 4-bit command nibble, properly escaping `0xC0`/`0xDB`
+    header bytes), `kiss_encode`, `kiss_decode`, `kiss_encode_vec`, `kiss_decode_vec`, and
+    `KissFrameIter` (`FEND=0xC0`, `FESC=0xDB`, `TFEND=0xDC`, `TFESC=0xDD`).
+
+## Design Highlights
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external
+  dependencies (`std` only) — compiles identically to native LLVM, BIR VM, and freestanding
+  `wasm32-unknown-unknown` with **0 host imports**.
+- **Proven zero-allocation (`@budget(max_heap_allocs: 0)`):** Every slice-based encoder,
+  decoder, in-place decoder, streaming state machine, and frame iterator is verified with
+  `@budget(max_heap_allocs: 0)` in the test suite.
+
+## Installation
+
+Add `cobs_framing` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_serial_link"
+    src: "."
+    deps: [
+        Dep { name: "cobs_framing", git: "https://github.com/Blood-Libs/cobs-framing", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Alloc COBS Encode / Decode
+
+```blood
+let payload: [u8; 4] = [0x11u8, 0x22u8, 0x00u8, 0x33u8]
+let enc: [u8; 16] = [0u8; 16]
+let dec: [u8; 16] = [0u8; 16]
+
+let enc_len: u64 = cobs_framing.encode(payload, mut enc)?
+let rep: cobs_framing.DecodeReport = cobs_framing.decode(enc[0u64..enc_len], mut dec)?
+assert rep.frame_size() == 4u64
+assert std.bytes.eq(dec[0u64..rep.frame_size], payload)
+```
+
+### Zero-Alloc HDLC Frame with CRC-16/X-25 FCS
+
+```blood
+let msg: [u8] = "telemetry-packet"
+let wire: [u8; 64] = [0u8; 64]
+let out: [u8; 32] = [0u8; 32]
+
+let wlen: u64 = cobs_framing.hdlc_encode_with_fcs(msg, mut wire)?
+let rep: cobs_framing.DecodeReport = cobs_framing.hdlc_decode_with_fcs(wire[0u64..wlen], mut out)?
+assert std.bytes.eq(out[0u64..rep.frame_size], msg)
+```
+
+### Iterating Concatenated Serial Frames
+
+```blood
+let it: cobs_framing.CobsFrameIter = cobs_framing.CobsFrameIter.new(rx_buffer)
+let frame_buf: [u8; 256] = [0u8; 256]
+loop {
+    let .Some(n) = it.next_decoded(mut frame_buf)? else { break }
+    let _ = frame_buf[0u64..n]
+}
+```
+
+## Parity & Coverage vs Upstream (`cobs 0.5.1`)
+
+| Feature / Area | `cobs_framing` `v0.1.0` | Upstream `cobs 0.5.1` | Notes |
+|---|---|---|---|
+| `max_encoding_overhead` / `max_encoding_length` | Complete | Complete | Exact bit-for-bit parity (`0 -> 1`, `ceil(n/254)`) |
+| `encode` / `encode_including_sentinels` / `encode_with_sentinel` | Complete (SIMD `find_byte` + `copy_bytes` + fused SIMD XOR) | Complete (byte-by-byte `EncoderState`) | `encode` returns `fails { FramingError }` instead of panicking |
+| `decode` / `decode_with_sentinel` / `decode_in_place` / `decode_in_place_report` | Complete (SIMD block decode + `DecodeReport`) | Complete (byte-by-byte `DecoderState` + `DecodeReport`) | `decode_with_sentinel` works on exact-size `dst` buffers without trailing garbage hazard |
+| Streaming `EncoderState`, `CobsEncoder`, `DecoderState`, `CobsDecoder`, `CobsDecoderOwned` | Complete (`@derive(Copy)` zero-alloc + owned variant) | Complete (`CobsDecoder<'a>`, `CobsDecoderHeapless<N>`, `CobsDecoderOwned`) | `CobsEncoder`/`CobsDecoder` take `mut dst: [u8]` per call (no lifetimes, `Copy`) |
+| `CobsFrameIter` over concatenated streams | Complete (`0x00` & custom sentinel) | Not included | Zero-alloc SIMD sentinel scanner |
+| COBS/R (`encode_r`, `decode_r`, `decode_r_in_place`) | Complete | Not included | Saves 1 byte when `last_byte >= code` |
+| SLIP (RFC 1055) + `SlipFrameIter` | Complete | Not included | Standard & double-END framing + in-place decode |
+| HDLC / PPP (RFC 1662) + CRC-16/X-25 FCS + `HdlcFrameIter` | Complete | Not included | `0x8408` table + `0xF0B8` good check, 0-scratch FCS strip |
+| KISS (AX.25 TNC) + `KissFrameIter` | Complete | Not included | 4-bit port/command nibbles, escapes `0xC0`/`0xDB` headers |
+| Zero-Alloc Proofs (`@budget(max_heap_allocs: 0)`) | Proven across all 5 protocols | `#![no_std]` supported (`default-features = false`) | Zero heap allocations verified by Blood BIR VM |
+| Freestanding `wasm32-unknown-unknown` (`0` host imports) | Supported (`caps: []`, `0` deps) | Supported (`default-features = false`) | Both compile freestanding with 0 host imports |
+
+## Known Limitations
+
+- `cobs_framing` `v0.1.0` operates strictly on in-memory slices and buffers (`caps: []`);
+  UART/TTY/serial port I/O and async transport drivers are intentionally outside the pure
+  framing layer.
+- HDLC / PPP implements the standard RFC 1662 16-bit CRC-16/X-25 FCS (`0x8408`) and
+  default `0x7E`/`0x7D` escape set; optional PPP Async-Control-Character-Map (ACCM) escaping
+  of arbitrary `< 0x20` control bytes and 32-bit FCS-32 are not included in `v0.1.0`.
+
+## Credits & License
+
+Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
+Upstream attribution (`jamesmunns/cobs.rs` `cobs 0.5.1`) and protocol references are
+documented in [`NOTICE.md`](NOTICE.md).

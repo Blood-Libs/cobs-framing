@@ -1,0 +1,365 @@
+/// Comprehensive unit tests for COBS/R, SLIP (RFC 1055), HDLC/PPP + CRC-16/X-25 (RFC 1662),
+/// and KISS (Amateur Radio / AX.25 TNC).
+namespace cobs_framing
+
+// ---------------------------------------------------------------------------
+// 1. COBS/R Tests
+// ---------------------------------------------------------------------------
+
+test "cobsr_canonical_vectors_and_overhead_savings" {
+    // Empty -> [0x01]
+    assert std.bytes.eq(encode_r_vec([]).view_of(), [0x01u8])
+    assert decode_r_vec([0x01u8])?.len() == 0u64
+
+    // [0x00] -> [0x01, 0x01] (ends in zero, no reduction)
+    assert std.bytes.eq(encode_r_vec([0x00u8]).view_of(), [0x01u8, 0x01u8])
+    assert std.bytes.eq(decode_r_vec([0x01u8, 0x01u8])?.view_of(), [0x00u8])
+
+    // [0x01] -> last (1) < code (2), no reduction -> [0x02, 0x01]
+    assert std.bytes.eq(encode_r_vec([0x01u8]).view_of(), [0x02u8, 0x01u8])
+    assert std.bytes.eq(decode_r_vec([0x02u8, 0x01u8])?.view_of(), [0x01u8])
+
+    // [0x02] -> last (2) >= code (2), REDUCED -> [0x02] (saves 1 byte!)
+    assert std.bytes.eq(encode_r_vec([0x02u8]).view_of(), [0x02u8])
+    assert std.bytes.eq(decode_r_vec([0x02u8])?.view_of(), [0x02u8])
+
+    // [1, 2, 3] -> last (3) < code (4), no reduction -> [4, 1, 2, 3]
+    assert std.bytes.eq(encode_r_vec([1u8, 2u8, 3u8]).view_of(), [4u8, 1u8, 2u8, 3u8])
+    assert std.bytes.eq(decode_r_vec([4u8, 1u8, 2u8, 3u8])?.view_of(), [1u8, 2u8, 3u8])
+
+    // [1, 2, 4] -> last (4) >= code (4), REDUCED -> [4, 1, 2] (0 overhead!)
+    assert std.bytes.eq(encode_r_vec([1u8, 2u8, 4u8]).view_of(), [4u8, 1u8, 2u8])
+    assert std.bytes.eq(decode_r_vec([4u8, 1u8, 2u8])?.view_of(), [1u8, 2u8, 4u8])
+
+    // [0, 0x11, 0x22, 0x99] -> last (0x99) >= code (4) -> [1, 0x99, 0x11, 0x22]
+    let e: Vec<u8> = encode_r_vec([0x00u8, 0x11u8, 0x22u8, 0x99u8])
+    assert std.bytes.eq(e.view_of(), [0x01u8, 0x99u8, 0x11u8, 0x22u8])
+    assert std.bytes.eq(decode_r_vec(e.view_of())?.view_of(), [0x00u8, 0x11u8, 0x22u8, 0x99u8])
+}
+
+test "cobsr_254_block_boundary_fe_vs_ff" {
+    // 254 bytes 1..=0xFE: last = 0xFE < 0xFF -> length 255 (no reduction)
+    let src_fe: Vec<u8> = Vec.with_capacity(254u64)
+    let i: u64 = 1u64
+    while i <= 254u64 {
+        src_fe.push(i.to_u8())
+        i += 1u64
+    }
+    let enc_fe: Vec<u8> = encode_r_vec(src_fe.view_of())
+    assert enc_fe.len() == 255u64
+    assert std.bytes.eq(decode_r_vec(enc_fe.view_of())?.view_of(), src_fe.view_of())
+
+    // 254 bytes 2..=0xFF: last = 0xFF >= 0xFF -> length 254 (ZERO OVERHEAD!)
+    let src_ff: Vec<u8> = Vec.with_capacity(254u64)
+    let j: u64 = 2u64
+    while j <= 255u64 {
+        src_ff.push(j.to_u8())
+        j += 1u64
+    }
+    let enc_ff: Vec<u8> = encode_r_vec(src_ff.view_of())
+    assert enc_ff.len() == 254u64
+    assert enc_ff[0u64] == 0xFFu8
+    assert std.bytes.eq(decode_r_vec(enc_ff.view_of())?.view_of(), src_ff.view_of())
+}
+
+test "cobsr_multiblock_512_and_trailing_zero" {
+    let src: Vec<u8> = Vec.with_capacity(512u64)
+    let i: u64 = 0u64
+    while i < 512u64 {
+        src.push(if i == 511u64 { 0xF0u8 } else { (1u64 + (i % 250u64)).to_u8() })
+        i += 1u64
+    }
+    let enc: Vec<u8> = encode_r_vec(src.view_of())
+    // 512 = 254 + 254 + 4; final block has code=5, last=0xF0 >= 5 -> saves 1 byte (514 vs 515)
+    assert enc.len() == 514u64
+    assert std.bytes.eq(decode_r_vec(enc.view_of())?.view_of(), src.view_of())
+
+    // Trailing zero after 254 non-zero bytes
+    let src_z: Vec<u8> = Vec.with_capacity(255u64)
+    let k: u64 = 2u64
+    while k <= 255u64 {
+        src_z.push(k.to_u8())
+        k += 1u64
+    }
+    src_z.push(0x00u8)
+    let enc_z: Vec<u8> = encode_r_vec(src_z.view_of())
+    assert enc_z.len() == 257u64
+    assert std.bytes.eq(decode_r_vec(enc_z.view_of())?.view_of(), src_z.view_of())
+}
+
+test "cobsr_in_place_and_errors" {
+    let src: [u8; 5] = [0x10u8, 0x00u8, 0x20u8, 0x30u8, 0xF0u8]
+    let buf: [u8; 16] = [0u8; 16]
+    let elen: u64 = encode_r(src, mut buf)?
+    assert elen == 5u64
+    let dlen: u64 = decode_r_in_place(mut buf[0u64..elen])?
+    assert dlen == 5u64
+    assert std.bytes.eq(buf[0u64..dlen], src)
+
+    let r_empty: Result<DecodeReport, FramingError> = try decode_r([], mut buf)
+    assert r_empty == .Err(.EmptyFrame)
+    let r_zeros: Result<DecodeReport, FramingError> = try decode_r([0u8, 0u8], mut buf)
+    assert r_zeros == .Err(.InvalidFrame { decoded_bytes: 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 2. SLIP (RFC 1055) Tests
+// ---------------------------------------------------------------------------
+
+test "slip_rfc1055_canonical_vectors" {
+    let src: [u8; 6] = [0x01u8, SLIP_END, 0x02u8, SLIP_ESC, 0x03u8, SLIP_END]
+    let expected: [u8; 10] = [
+        0x01u8, SLIP_ESC, SLIP_ESC_END, 0x02u8, SLIP_ESC, SLIP_ESC_ESC,
+        0x03u8, SLIP_ESC, SLIP_ESC_END, SLIP_END,
+    ]
+    let enc: [u8; 32] = [0u8; 32]
+    let elen: u64 = slip_encode(src, mut enc)?
+    assert elen == 10u64
+    assert std.bytes.eq(enc[0u64..elen], expected)
+
+    let dec: [u8; 32] = [0u8; 32]
+    let rep: DecodeReport = slip_decode(enc[0u64..elen], mut dec)?
+    assert rep.parsed_size == 10u64
+    assert rep.frame_size == 6u64
+    assert std.bytes.eq(dec[0u64..rep.frame_size], src)
+
+    // Double-END framing (leading + trailing 0xC0)
+    let enc2: [u8; 32] = [0u8; 32]
+    let elen2: u64 = slip_encode_double_end(src, mut enc2)?
+    assert elen2 == 11u64
+    assert enc2[0u64] == SLIP_END
+    assert enc2[elen2 - 1u64] == SLIP_END
+    let rep2: DecodeReport = slip_decode(enc2[0u64..elen2], mut dec)?
+    assert rep2.parsed_size == 11u64
+    assert rep2.frame_size == 6u64
+    assert std.bytes.eq(dec[0u64..rep2.frame_size], src)
+}
+
+test "slip_decode_in_place_and_vec" {
+    let payload: [u8; 8] = [SLIP_ESC, SLIP_END, 0x41u8, 0x42u8, SLIP_END, SLIP_ESC, 0x00u8, 0xFFu8]
+    let ev: Vec<u8> = slip_encode_vec(payload)
+    let dv: Vec<u8> = slip_decode_vec(ev.view_of())?
+    assert std.bytes.eq(dv.view_of(), payload)
+
+    let ip_len: u64 = slip_decode_in_place(mut ev.slice_mut(0u64, ev.len()))?
+    assert ip_len == payload.len()
+    assert std.bytes.eq(ev.view_of()[0u64..ip_len], payload)
+}
+
+test "slip_frame_iter_multi_frame_stream" {
+    let p1: [u8] = "telemetry-1"
+    let p2: [u8; 3] = [SLIP_END, SLIP_ESC, 0x42u8]
+    let p3: [u8] = "done"
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_byte(SLIP_END)
+    stream.push_bytes(slip_encode_vec(p1).view_of())
+    stream.push_byte(SLIP_END)
+    stream.push_bytes(slip_encode_vec(p2).view_of())
+    stream.push_bytes(slip_encode_vec(p3).view_of())
+
+    let it: SlipFrameIter = SlipFrameIter.new(stream.view_of())
+    let dst: [u8; 64] = [0u8; 64]
+    let .Some(n1) = it.next_decoded(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..n1], p1)
+    let .Some(n2) = it.next_decoded(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..n2], p2)
+    let .Some(n3) = it.next_decoded(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..n3], p3)
+    assert it.next_decoded(mut dst)?.is_none()
+}
+
+test "slip_error_paths_invalid_escape_truncated_small_buf" {
+    let dst: [u8; 16] = [0u8; 16]
+    assert (try slip_decode([], mut dst)) == .Err(.EmptyFrame)
+    assert (try slip_decode([SLIP_END, SLIP_END], mut dst)) == .Err(.EmptyFrame)
+    assert (try slip_decode([0x01u8, SLIP_ESC], mut dst)) == .Err(.UnexpectedEnd { at: 1u64 })
+    assert (try slip_decode([0x01u8, SLIP_ESC, 0x99u8, SLIP_END], mut dst)) == .Err(.InvalidEscape { byte: 0x99u8, at: 2u64 })
+
+    let tiny: [u8; 2] = [0u8; 2]
+    assert (try slip_encode([0x01u8, 0x02u8, 0x03u8], mut tiny)) is .Err(.DestBufTooSmall { .. })
+    assert (try slip_decode([0x01u8, 0x02u8, 0x03u8, SLIP_END], mut tiny)) is .Err(.DestBufTooSmall { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. HDLC / PPP + CRC-16/X-25 (RFC 1662) Tests
+// ---------------------------------------------------------------------------
+
+test "hdlc_crc16_x25_standard_check_vector" {
+    let check_input: [u8] = "123456789"
+    let fcs: u16 = hdlc_fcs16(check_input)
+    assert fcs == 0x906Eu16
+
+    let with_fcs: [u8; 11] = [
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8,
+        0x6Eu8, 0x90u8,
+    ]
+    assert hdlc_fcs16_update(HDLC_FCS_INIT, with_fcs) == HDLC_FCS_GOOD
+    assert hdlc_fcs16_verify(with_fcs)
+    assert !hdlc_fcs16_verify([0x00u8])
+}
+
+test "hdlc_encode_decode_no_fcs_vectors" {
+    let src: [u8; 5] = [0x01u8, HDLC_FLAG, 0x02u8, HDLC_ESC, 0x03u8]
+    let expected: [u8; 9] = [
+        HDLC_FLAG, 0x01u8, HDLC_ESC, 0x5Eu8, 0x02u8, HDLC_ESC, 0x5Du8, 0x03u8, HDLC_FLAG,
+    ]
+    let enc: [u8; 32] = [0u8; 32]
+    let elen: u64 = hdlc_encode(src, mut enc)?
+    assert elen == 9u64
+    assert std.bytes.eq(enc[0u64..elen], expected)
+
+    let dec: [u8; 32] = [0u8; 32]
+    let rep: DecodeReport = hdlc_decode(enc[0u64..elen], mut dec)?
+    assert rep.parsed_size == 9u64
+    assert rep.frame_size == 5u64
+    assert std.bytes.eq(dec[0u64..rep.frame_size], src)
+}
+
+test "hdlc_encode_decode_with_fcs_roundtrip" {
+    // Test empty payload, special-byte payload, and exact-size destination buffer (no +2 scratch needed!)
+    let enc: [u8; 128] = [0u8; 128]
+    let empty_len: u64 = hdlc_encode_with_fcs([], mut enc)?
+    let empty_dst: [u8; 0] = []
+    let empty_rep: DecodeReport = hdlc_decode_with_fcs(enc[0u64..empty_len], mut empty_dst)?
+    assert empty_rep.frame_size == 0u64
+    assert empty_rep.parsed_size == empty_len
+
+    let msg: [u8; 12] = [0xFFu8, 0x03u8, 0x00u8, 0x21u8, HDLC_FLAG, HDLC_ESC, 0x20u8, 0x00u8, 0xAAu8, 0x55u8, 0x7Eu8, 0x7Du8]
+    let mlen: u64 = hdlc_encode_with_fcs(msg, mut enc)?
+    assert enc[0u64] == HDLC_FLAG
+    assert enc[mlen - 1u64] == HDLC_FLAG
+    // Verify no internal 0x7E flag bytes
+    assert std.bytes.find_byte(enc[1u64..mlen - 1u64], 0u64, mlen - 2u64, HDLC_FLAG) == mlen - 2u64
+
+    let exact_dst: [u8; 12] = [0u8; 12]
+    let rep: DecodeReport = hdlc_decode_with_fcs(enc[0u64..mlen], mut exact_dst)?
+    assert rep.frame_size == 12u64
+    assert rep.parsed_size == mlen
+    assert std.bytes.eq(exact_dst, msg)
+
+    // Vec helpers
+    let ev: Vec<u8> = hdlc_encode_with_fcs_vec(msg)
+    let dv: Vec<u8> = hdlc_decode_with_fcs_vec(ev.view_of())?
+    assert std.bytes.eq(dv.view_of(), msg)
+}
+
+test "hdlc_fcs_corruption_and_abort_sequence_detection" {
+    let payload: [u8] = "sensor-frame-42"
+    let frame: Vec<u8> = hdlc_encode_with_fcs_vec(payload)
+    // Flip a bit in the payload byte
+    frame[3u64] = frame[3u64] ^ 0x01u8
+    let dst: [u8; 64] = [0u8; 64]
+    let r_bad: Result<DecodeReport, FramingError> = try hdlc_decode_with_fcs(frame.view_of(), mut dst)
+    assert r_bad is .Err(.BadFcs { .. })
+
+    // HDLC abort sequence: 0x7D followed by 0x7E
+    let abort_seq: [u8; 4] = [HDLC_FLAG, 0x01u8, HDLC_ESC, HDLC_FLAG]
+    assert (try hdlc_decode(abort_seq, mut dst)) == .Err(.InvalidEscape { byte: HDLC_FLAG, at: 3u64 })
+    assert (try hdlc_decode_with_fcs(abort_seq, mut dst)) == .Err(.InvalidEscape { byte: HDLC_FLAG, at: 3u64 })
+
+    // Frame shorter than 2-byte FCS
+    assert (try hdlc_decode_with_fcs([HDLC_FLAG, 0x42u8, HDLC_FLAG], mut dst)) == .Err(.FrameTooShort { needed: 2u64, available: 1u64 })
+}
+
+test "hdlc_frame_iter_stream_with_and_without_fcs" {
+    let p1: [u8] = "ppp-lcp-req"
+    let p2: [u8; 4] = [HDLC_FLAG, HDLC_ESC, 0x00u8, 0xFFu8]
+
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.push_bytes(hdlc_encode_with_fcs_vec(p1).view_of())
+    s.push_byte(HDLC_FLAG)
+    s.push_bytes(hdlc_encode_with_fcs_vec(p2).view_of())
+
+    let it: HdlcFrameIter = HdlcFrameIter.new(s.view_of())
+    let dst: [u8; 64] = [0u8; 64]
+    let .Some(n1) = it.next_decoded_with_fcs(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..n1], p1)
+    let .Some(n2) = it.next_decoded_with_fcs(mut dst)? else { assert false; return }
+    assert std.bytes.eq(dst[0u64..n2], p2)
+    assert it.next_decoded_with_fcs(mut dst)?.is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 4. KISS (Amateur Radio / AX.25 TNC) Tests
+// ---------------------------------------------------------------------------
+
+test "kiss_header_nibble_encoding_and_validation" {
+    let h0: KissHeader = KissHeader.data(0u8)?
+    assert h0.port == 0u8 && h0.command == KISS_CMD_DATA && h0.to_byte() == 0x00u8 && !h0.is_return()
+
+    let h_ret: KissHeader = KissHeader.new(0x0Fu8, KISS_CMD_RETURN)?
+    assert h_ret.to_byte() == 0xFFu8 && h_ret.is_return()
+    assert KissHeader.from_byte(0xFFu8) == h_ret
+
+    let h_port5: KissHeader = KissHeader.new(5u8, KISS_CMD_TX_DELAY)?
+    assert h_port5.to_byte() == 0x51u8
+    assert KissHeader.from_byte(0x51u8) == h_port5
+
+    assert (try KissHeader.new(16u8, 0u8)) == .Err(.InvalidKissPort { port: 16u8 })
+    assert (try KissHeader.new(0u8, 16u8)) == .Err(.InvalidKissCommand { command: 16u8 })
+}
+
+test "kiss_encode_decode_ax25_and_escaped_header_bytes" {
+    let ax25: [u8; 10] = [0x82u8, 0xA0u8, 0xA4u8, 0xA6u8, KISS_FEND, KISS_FESC, 0x03u8, 0xF0u8, 0x48u8, 0x69u8]
+    let enc: [u8; 64] = [0u8; 64]
+    let dec: [u8; 64] = [0u8; 64]
+
+    // Normal port 0, data command (header = 0x00)
+    let elen: u64 = kiss_encode(0u8, KISS_CMD_DATA, ax25, mut enc)?
+    assert enc[0u64] == KISS_FEND
+    assert enc[elen - 1u64] == KISS_FEND
+    let rep: KissDecodeReport = kiss_decode(enc[0u64..elen], mut dec)?
+    assert rep.header == KissHeader { port: 0u8, command: KISS_CMD_DATA }
+    assert rep.parsed_size == elen
+    assert rep.frame_size == ax25.len()
+    assert std.bytes.eq(dec[0u64..rep.frame_size], ax25)
+
+    // Escaped header byte edge case #1: port 0xC, command 0x0 -> header byte 0xC0 (KISS_FEND)!
+    let elen_c0: u64 = kiss_encode(0x0Cu8, 0x00u8, [0x41u8, 0x42u8], mut enc)?
+    assert enc[1u64] == KISS_FESC && enc[2u64] == KISS_TFEND
+    let rep_c0: KissDecodeReport = kiss_decode(enc[0u64..elen_c0], mut dec)?
+    assert rep_c0.header == KissHeader { port: 0x0Cu8, command: 0x00u8 }
+    assert std.bytes.eq(dec[0u64..rep_c0.frame_size], [0x41u8, 0x42u8])
+
+    // Escaped header byte edge case #2: port 0xD, command 0xB -> header byte 0xDB (KISS_FESC)!
+    let elen_db: u64 = kiss_encode(0x0Du8, 0x0Bu8, [0x99u8], mut enc)?
+    assert enc[1u64] == KISS_FESC && enc[2u64] == KISS_TFESC
+    let rep_db: KissDecodeReport = kiss_decode(enc[0u64..elen_db], mut dec)?
+    assert rep_db.header == KissHeader { port: 0x0Du8, command: 0x0Bu8 }
+    assert std.bytes.eq(dec[0u64..rep_db.frame_size], [0x99u8])
+}
+
+test "kiss_frame_iter_multi_port_stream" {
+    let f1: Vec<u8> = kiss_encode_vec(0u8, KISS_CMD_TX_DELAY, [30u8])?
+    let f2: Vec<u8> = kiss_encode_vec(2u8, KISS_CMD_DATA, "CQ DE K3MC")?
+    let f3: Vec<u8> = kiss_encode_vec(0x0Fu8, KISS_CMD_RETURN, [])?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+    stream.push_bytes(f3.view_of())
+
+    let it: KissFrameIter = KissFrameIter.new(stream.view_of())
+    let dst: [u8; 64] = [0u8; 64]
+    let .Some(r1) = it.next_decoded(mut dst)? else { assert false; return }
+    assert r1.header.port == 0u8 && r1.header.command == KISS_CMD_TX_DELAY && r1.frame_size == 1u64 && dst[0u64] == 30u8
+
+    let .Some(r2) = it.next_decoded(mut dst)? else { assert false; return }
+    assert r2.header.port == 2u8 && r2.header.command == KISS_CMD_DATA
+    assert std.bytes.eq(dst[0u64..r2.frame_size], "CQ DE K3MC")
+
+    let .Some(r3) = it.next_decoded(mut dst)? else { assert false; return }
+    assert r3.header.is_return() && r3.frame_size == 0u64
+
+    assert it.next_decoded(mut dst)?.is_none()
+}
+
+test "kiss_error_paths_empty_invalid_escape_dangling_fesc" {
+    let dst: [u8; 16] = [0u8; 16]
+    assert (try kiss_decode([], mut dst)) == .Err(.EmptyFrame)
+    assert (try kiss_decode([KISS_FEND, KISS_FEND], mut dst)) == .Err(.EmptyFrame)
+    assert (try kiss_decode([KISS_FEND, KISS_FESC], mut dst)) == .Err(.UnexpectedEnd { at: 1u64 })
+    assert (try kiss_decode([KISS_FEND, 0x00u8, KISS_FESC, 0x42u8, KISS_FEND], mut dst)) == .Err(.InvalidEscape { byte: 0x42u8, at: 3u64 })
+    assert (try kiss_decode([KISS_FEND, KISS_FESC, 0x11u8, KISS_FEND], mut dst)) == .Err(.InvalidEscape { byte: 0x11u8, at: 2u64 })
+}

@@ -1,0 +1,321 @@
+/// KISS (Keep It Simple, Stupid — Amateur Radio / AX.25 TNC Framing, Chepponis & Karn 1987).
+///
+/// Delimits frames with `FEND` (`0xC0`), escapes `FEND` as `FESC TFEND` (`0xDB 0xDC`) and
+/// `FESC` as `FESC TFESC` (`0xDB 0xDD`), and carries a 1-byte type header splitting the
+/// high nibble (TNC port `0..=15`) and low nibble (command `0..=15`).
+namespace cobs_framing
+
+/// KISS Frame End delimiter (`0xC0`).
+pub const KISS_FEND: u8 = 0xC0u8
+
+/// KISS Frame Escape prefix (`0xDB`).
+pub const KISS_FESC: u8 = 0xDBu8
+
+/// KISS Transposed Frame End (`0xDC`).
+pub const KISS_TFEND: u8 = 0xDCu8
+
+/// KISS Transposed Frame Escape (`0xDD`).
+pub const KISS_TFESC: u8 = 0xDDu8
+
+/// KISS command nibble: Data frame (`0x0`).
+pub const KISS_CMD_DATA: u8 = 0x00u8
+
+/// KISS command nibble: TX Delay in 10 ms units (`0x1`).
+pub const KISS_CMD_TX_DELAY: u8 = 0x01u8
+
+/// KISS command nibble: P-persistence parameter (`0x2`).
+pub const KISS_CMD_PERSISTENCE: u8 = 0x02u8
+
+/// KISS command nibble: Slot time in 10 ms units (`0x3`).
+pub const KISS_CMD_SLOT_TIME: u8 = 0x03u8
+
+/// KISS command nibble: TX tail in 10 ms units (`0x4`).
+pub const KISS_CMD_TX_TAIL: u8 = 0x04u8
+
+/// KISS command nibble: Full duplex flag (`0x5`).
+pub const KISS_CMD_FULL_DUPLEX: u8 = 0x05u8
+
+/// KISS command nibble: Set hardware (`0x6`).
+pub const KISS_CMD_SET_HARDWARE: u8 = 0x06u8
+
+/// KISS command nibble: Exit KISS mode / Return (`0xF`, paired with port `0xF` = `0xFF`).
+pub const KISS_CMD_RETURN: u8 = 0x0Fu8
+
+/// Parsed 1-byte KISS frame type header (4-bit TNC port + 4-bit command).
+@derive(Copy, Eq, Show)
+pub struct KissHeader {
+    /// TNC radio port index (`0..=15`, high nibble).
+    pub port: u8
+    /// KISS command code (`0..=15`, low nibble).
+    pub command: u8
+}
+
+/// Construct a validated `KissHeader` (`port <= 15`, `command <= 15`).
+@inline(always)
+pub fn KissHeader.new(port: u8, command: u8) -> KissHeader fails { FramingError } {
+    if port > 0x0Fu8 {
+        fail .InvalidKissPort { port: port }
+    }
+    if command > 0x0Fu8 {
+        fail .InvalidKissCommand { command: command }
+    }
+    KissHeader { port: port, command: command }
+}
+
+/// Construct a KISS data-frame header (`command = KISS_CMD_DATA`) for `port` (`0..=15`).
+@inline(always)
+pub fn KissHeader.data(port: u8) -> KissHeader fails { FramingError } {
+    KissHeader.new(port, KISS_CMD_DATA)?
+}
+
+/// Unpack a wire type byte into `(port, command)`.
+@inline(always)
+pub fn KissHeader.from_byte(b: u8) -> KissHeader {
+    KissHeader { port: (b >> 4u8) & 0x0Fu8, command: b & 0x0Fu8 }
+}
+
+/// Pack `(port, command)` into a single wire type byte.
+@inline(always)
+pub fn KissHeader.to_byte(h: KissHeader) -> u8 {
+    ((h.port & 0x0Fu8) << 4u8) | (h.command & 0x0Fu8)
+}
+
+/// Return true if this header is the special KISS Return command (`0xFF`, port `15`, cmd `15`).
+@inline(always)
+pub fn KissHeader.is_return(h: KissHeader) -> bool {
+    h.port == 0x0Fu8 && h.command == KISS_CMD_RETURN
+}
+
+/// Result of decoding a single KISS frame.
+@derive(Copy, Eq, Show)
+pub struct KissDecodeReport {
+    /// Decoded port and command header byte.
+    pub header: KissHeader
+    /// Total encoded source bytes consumed (including delimiters).
+    pub parsed_size: u64
+    /// Number of payload bytes written to `dst` (excluding the 1-byte KISS header).
+    pub frame_size: u64
+}
+
+/// Worst-case KISS encoded length for a payload of `payload_len` bytes.
+@inline(always)
+pub fn kiss_max_encoding_length(payload_len: u64) -> u64 {
+    (payload_len + 1u64) * 2u64 + 2u64
+}
+
+/// Write a single byte into `dst` at `out`, applying KISS `FEND`/`FESC` escaping.
+@inline(always)
+@overflow(wrap)
+priv fn kiss_write_escaped_byte(byte: u8, mut dst: [u8], out: u64) -> u64 fails { FramingError } {
+    let dlen: u64 = dst.len()
+    if byte == KISS_FEND {
+        if out + 2u64 > dlen {
+            fail .DestBufTooSmall { needed: out + 2u64, available: dlen }
+        }
+        dst[out] = KISS_FESC
+        dst[out + 1u64] = KISS_TFEND
+        out + 2u64
+    } else if byte == KISS_FESC {
+        if out + 2u64 > dlen {
+            fail .DestBufTooSmall { needed: out + 2u64, available: dlen }
+        }
+        dst[out] = KISS_FESC
+        dst[out + 1u64] = KISS_TFESC
+        out + 2u64
+    } else {
+        if out >= dlen {
+            fail .DestBufTooSmall { needed: out + 1u64, available: dlen }
+        }
+        dst[out] = byte
+        out + 1u64
+    }
+}
+
+/// Encode a KISS frame (`FEND` + escaped `(port << 4 | command)` + escaped `payload` + `FEND`).
+@overflow(wrap)
+pub fn kiss_encode(port: u8, command: u8, payload: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    let hdr: KissHeader = KissHeader.new(port, command)?
+    let dlen: u64 = dst.len()
+    if dlen < 3u64 {
+        fail .DestBufTooSmall { needed: 3u64, available: dlen }
+    }
+    dst[0u64] = KISS_FEND
+    let out: u64 = kiss_write_escaped_byte(hdr.to_byte(), mut dst, 1u64)?
+
+    let n: u64 = payload.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte2(payload, pos, n, KISS_FEND, KISS_FESC)
+        let run: u64 = hit - pos
+        if run > 0u64 {
+            if out + run > dlen {
+                fail .DestBufTooSmall { needed: out + run, available: dlen }
+            }
+            let _ = std.slice.copy_bytes(mut dst[out..out + run], payload[pos..hit])
+            out += run
+        }
+        if hit < n {
+            if out + 2u64 > dlen {
+                fail .DestBufTooSmall { needed: out + 2u64, available: dlen }
+            }
+            dst[out] = KISS_FESC
+            dst[out + 1u64] = if payload[hit] == KISS_FEND { KISS_TFEND } else { KISS_TFESC }
+            out += 2u64
+            pos = hit + 1u64
+        } else {
+            pos = n
+        }
+    }
+
+    if out >= dlen {
+        fail .DestBufTooSmall { needed: out + 1u64, available: dlen }
+    }
+    dst[out] = KISS_FEND
+    out + 1u64
+}
+
+/// Decode one KISS frame from `src` into `dst`, returning its header and decoded payload length.
+///
+/// Leading `FEND` (`0xC0`) bytes are skipped; the type byte itself is properly unescaped if
+/// `(port << 4 | command)` happens to equal `0xC0` or `0xDB`.
+@overflow(wrap)
+pub fn kiss_decode(src: [u8], mut dst: [u8]) -> KissDecodeReport fails { FramingError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .EmptyFrame
+    }
+    let si: u64 = 0u64
+    while si < slen && src[si] == KISS_FEND {
+        si += 1u64
+    }
+    if si == slen {
+        fail .EmptyFrame
+    }
+
+    // Decode the first byte (KISS type header: port nibble + command nibble).
+    let type_byte: u8 = if src[si] == KISS_FESC {
+        if si + 1u64 >= slen {
+            fail .UnexpectedEnd { at: si }
+        }
+        let esc_b: u8 = src[si + 1u64]
+        si += 2u64
+        if esc_b == KISS_TFEND {
+            KISS_FEND
+        } else if esc_b == KISS_TFESC {
+            KISS_FESC
+        } else {
+            fail .InvalidEscape { byte: esc_b, at: si - 1u64 }
+        }
+    } else {
+        let b: u8 = src[si]
+        si += 1u64
+        b
+    }
+    let header: KissHeader = KissHeader.from_byte(type_byte)
+
+    let dlen: u64 = dst.len()
+    let di: u64 = 0u64
+    while si < slen {
+        let hit: u64 = std.bytes.find_byte2(src, si, slen, KISS_FEND, KISS_FESC)
+        let run: u64 = hit - si
+        if run > 0u64 {
+            if di + run > dlen {
+                fail .DestBufTooSmall { needed: di + run, available: dlen }
+            }
+            let _ = std.slice.copy_bytes(mut dst[di..di + run], src[si..hit])
+            di += run
+        }
+        if hit == slen {
+            si = slen
+            break
+        }
+        let b: u8 = src[hit]
+        if b == KISS_FEND {
+            return KissDecodeReport { header: header, parsed_size: hit + 1u64, frame_size: di }
+        }
+        if hit + 1u64 >= slen {
+            fail .UnexpectedEnd { at: hit }
+        }
+        let esc_next: u8 = src[hit + 1u64]
+        let decoded: u8 = if esc_next == KISS_TFEND {
+            KISS_FEND
+        } else if esc_next == KISS_TFESC {
+            KISS_FESC
+        } else {
+            fail .InvalidEscape { byte: esc_next, at: hit + 1u64 }
+        }
+        if di >= dlen {
+            fail .DestBufTooSmall { needed: di + 1u64, available: dlen }
+        }
+        dst[di] = decoded
+        di += 1u64
+        si = hit + 2u64
+    }
+
+    KissDecodeReport { header: header, parsed_size: si, frame_size: di }
+}
+
+/// Encode a KISS frame into a newly allocated `Vec<u8>`.
+pub fn kiss_encode_vec(port: u8, command: u8, payload: [u8]) -> Vec<u8> fails { FramingError } {
+    let _ = KissHeader.new(port, command)?
+    let cap: u64 = kiss_max_encoding_length(payload.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = kiss_encode(port, command, payload, mut buf.slice_mut(0u64, cap))?
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode a KISS frame into a `(KissHeader, Vec<u8>)` pair.
+pub fn kiss_decode_vec(src: [u8]) -> (KissHeader, Vec<u8>) fails { FramingError } {
+    if src.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    let cap: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let rep: KissDecodeReport = kiss_decode(src, mut buf.slice_mut(0u64, cap))?
+    buf.truncate(rep.frame_size)
+    (rep.header, std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Zero-allocation iterator over `FEND`-delimited KISS frames in a contiguous stream.
+@derive(Copy, Eq)
+pub struct KissFrameIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a new `KissFrameIter` positioned at offset `0`.
+@inline(always)
+pub fn KissFrameIter.new(data: [u8]) -> KissFrameIter {
+    KissFrameIter { data: data, pos: 0u64 }
+}
+
+/// Return the unconsumed remainder of the stream.
+@inline(always)
+pub fn KissFrameIter.remaining(it: KissFrameIter) -> [u8] {
+    it.data[it.pos..it.data.len()]
+}
+
+/// Yield the next non-empty raw KISS frame slice (between `0xC0` delimiters), or `.None` at EOF.
+pub fn KissFrameIter.next_raw(mut it: KissFrameIter) -> Option<[u8]> {
+    let total: u64 = it.data.len()
+    let p: u64 = it.pos
+    while p < total && it.data[p] == KISS_FEND {
+        p += 1u64
+    }
+    if p >= total {
+        it.pos = total
+        return .None
+    }
+    let end_pos: u64 = std.bytes.find_byte(it.data, p, total, KISS_FEND)
+    let raw: [u8] = it.data[p..end_pos]
+    it.pos = if end_pos < total { end_pos + 1u64 } else { total }
+    .Some(raw)
+}
+
+/// Decode the next KISS frame in the stream into `dst`, returning `.Some(KissDecodeReport)`.
+pub fn KissFrameIter.next_decoded(mut it: KissFrameIter, mut dst: [u8]) -> Option<KissDecodeReport> fails { FramingError } {
+    let .Some(raw) = it.next_raw() else { return .None }
+    let rep: KissDecodeReport = kiss_decode(raw, mut dst)?
+    .Some(rep)
+}

@@ -1,0 +1,922 @@
+/// Consistent Overhead Byte Stuffing (COBS — Cheshire & Baker 1999) with full parity
+/// against `cobs 0.5.1` (`jamesmunns/cobs.rs`).
+///
+/// Uses SIMD `std.bytes.find_byte`, SIMD `std.slice.copy_bytes`, and single-pass
+/// fused `std.simd.u8x32` XOR block transforms for zero-allocation wire-speed framing.
+namespace cobs_framing
+
+/// Default COBS frame delimiter (sentinel) byte.
+pub const COBS_DEFAULT_SENTINEL: u8 = 0x00u8
+
+/// Maximum number of consecutive non-sentinel payload bytes per COBS block (`0xFF - 1`).
+pub const COBS_MAX_BLOCK: u64 = 254u64
+
+/// Calculate the maximum framing overhead in bytes for a message of `source_len` bytes.
+///
+/// Matches `cobs 0.5.1::max_encoding_overhead`: returns `1` for an empty payload,
+/// and `ceil(source_len / 254)` otherwise.
+@inline(always)
+pub fn max_encoding_overhead(source_len: u64) -> u64 {
+    if source_len == 0u64 {
+        1u64
+    } else {
+        let q: u64 = source_len / COBS_MAX_BLOCK
+        let r: u64 = source_len % COBS_MAX_BLOCK
+        if r > 0u64 { q + 1u64 } else { q }
+    }
+}
+
+/// Calculate the maximum encoded length (excluding trailing sentinel) for `source_len` bytes.
+///
+/// Matches `cobs 0.5.1::max_encoding_length`: `source_len + max_encoding_overhead(source_len)`.
+@inline(always)
+pub fn max_encoding_length(source_len: u64) -> u64 {
+    source_len + max_encoding_overhead(source_len)
+}
+
+// ---------------------------------------------------------------------------
+// Internal SIMD bulk XOR helpers (zero-alloc, portable x86-64 / ARM64 / WASM)
+// ---------------------------------------------------------------------------
+
+/// Copy `n` bytes from `src[0..n]` to `dst[0..n]`, XORing every byte with `sentinel` in one pass.
+@overflow(wrap)
+priv fn copy_xor_bytes_bulk(mut dst: [u8], src: [u8], n: u64, sentinel: u8) {
+    if n < 32u64 || n > dst.len() || n > src.len() {
+        return
+    }
+    let sv: simd<u8, 32> = std.simd.u8x32.splat(sentinel)
+    let i: u64 = 0u64
+    if n >= 64u64 {
+        let end64: u64 = n - 64u64
+        while i <= end64 {
+            if i + 64u64 > src.len() || i + 64u64 > dst.len() {
+                break
+            }
+            std.simd.u8x32.store(std.simd.u8x32.load(src, i) ^ sv, mut dst, i)
+            std.simd.u8x32.store(std.simd.u8x32.load(src, i + 32u64) ^ sv, mut dst, i + 32u64)
+            i += 64u64
+        }
+    }
+    if i + 32u64 <= n {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, i) ^ sv, mut dst, i)
+        i += 32u64
+    }
+    if i < n {
+        let tail: u64 = n - 32u64
+        std.simd.u8x32.store(std.simd.u8x32.load(src, tail) ^ sv, mut dst, tail)
+    }
+}
+
+/// Fused SIMD/SWAR copy-and-XOR for non-overlapping `src` -> `dst` of length `n`.
+@inline(always)
+@overflow(wrap)
+priv fn copy_xor_bytes(mut dst: [u8], src: [u8], sentinel: u8) {
+    let n: u64 = if dst.len() < src.len() { dst.len() } else { src.len() }
+    if n >= 32u64 {
+        copy_xor_bytes_bulk(mut dst, src, n, sentinel)
+    } else if n >= 16u64 {
+        let sv: simd<u8, 16> = std.simd.u8x16.splat(sentinel)
+        let tail: u64 = n - 16u64
+        let a: simd<u8, 16> = std.simd.u8x16.load(src, 0u64) ^ sv
+        let b: simd<u8, 16> = std.simd.u8x16.load(src, tail) ^ sv
+        std.simd.u8x16.store(a, mut dst, 0u64)
+        std.simd.u8x16.store(b, mut dst, tail)
+    } else if n >= 8u64 {
+        let s64: u64 = sentinel.to_u64() * 0x0101_0101_0101_0101u64
+        let tail: u64 = n - 8u64
+        let a: u64 = std.bytes.load_u64_le(src, 0u64) ^ s64
+        let b: u64 = std.bytes.load_u64_le(src, tail) ^ s64
+        std.bytes.store_u64_le_slice(mut dst, 0u64, a)
+        std.bytes.store_u64_le_slice(mut dst, tail, b)
+    } else if n >= 4u64 {
+        let s32: u32 = sentinel.to_u32() * 0x0101_0101u32
+        let tail: u64 = n - 4u64
+        let a: u32 = std.bytes.load_u32_le(src, 0u64) ^ s32
+        let b: u32 = std.bytes.load_u32_le(src, tail) ^ s32
+        std.bytes.store_u32_le_slice(mut dst, 0u64, a)
+        std.bytes.store_u32_le_slice(mut dst, tail, b)
+    } else if n >= 2u64 {
+        let b0: u8 = src[0u64] ^ sentinel
+        let b1: u8 = src[1u64] ^ sentinel
+        let b2: u8 = src[n - 1u64] ^ sentinel
+        dst[0u64] = b0
+        dst[1u64] = b1
+        dst[n - 1u64] = b2
+    } else if n == 1u64 {
+        dst[0u64] = src[0u64] ^ sentinel
+    }
+}
+
+/// In-place SIMD/SWAR XOR of every byte in `buf` with `sentinel`.
+@overflow(wrap)
+priv fn xor_in_place(mut buf: [u8], sentinel: u8) {
+    let n: u64 = buf.len()
+    if n == 0u64 || sentinel == 0u8 {
+        return
+    }
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let sv: simd<u8, 32> = std.simd.u8x32.splat(sentinel)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(buf, i) ^ sv, mut buf, i)
+            i += 32u64
+        }
+    }
+    if i + 16u64 <= n {
+        let sv16: simd<u8, 16> = std.simd.u8x16.splat(sentinel)
+        std.simd.u8x16.store(std.simd.u8x16.load(buf, i) ^ sv16, mut buf, i)
+        i += 16u64
+    }
+    if i + 8u64 <= n {
+        let s64: u64 = sentinel.to_u64() * 0x0101_0101_0101_0101u64
+        std.bytes.store_u64_le_slice(mut buf, i, std.bytes.load_u64_le(buf, i) ^ s64)
+        i += 8u64
+    }
+    while i < n {
+        buf[i] = buf[i] ^ sentinel
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block SIMD COBS Encoder & Decoder (100% parity with `cobs 0.5.1`)
+// ---------------------------------------------------------------------------
+
+/// Encode `src` into `dst` using standard COBS (sentinel `0x00`, without writing a trailing sentinel).
+///
+/// An empty `src` encodes as a single byte `[0x01]` (matching `cobs 0.5.1`).
+/// Returns the number of bytes written to `dst`.
+@overflow(wrap)
+pub fn encode(src: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    if n == 0u64 {
+        if dlen < 1u64 {
+            fail .DestBufTooSmall { needed: 1u64, available: dlen }
+        }
+        dst[0u64] = 0x01u8
+        return 1u64
+    }
+
+    let pos: u64 = 0u64
+    let out: u64 = 0u64
+    let ended_on_zero: bool = false
+
+    while pos < n {
+        let rem: u64 = n - pos
+        let limit: u64 = if rem > COBS_MAX_BLOCK { pos + COBS_MAX_BLOCK } else { n }
+        let zero_pos: u64 = std.bytes.find_byte(src, pos, limit, 0u8)
+        let run: u64 = zero_pos - pos
+        let need: u64 = out + 1u64 + run
+        if need > dlen {
+            fail .DestBufTooSmall { needed: need, available: dlen }
+        }
+        dst[out] = (run + 1u64).to_u8()
+        if run > 0u64 {
+            let _ = std.slice.copy_bytes(mut dst[out + 1u64..need], src[pos..zero_pos])
+        }
+        out = need
+        if zero_pos < limit {
+            pos = zero_pos + 1u64
+            ended_on_zero = true
+        } else {
+            pos = limit
+            ended_on_zero = false
+        }
+    }
+
+    if ended_on_zero {
+        if out >= dlen {
+            fail .DestBufTooSmall { needed: out + 1u64, available: dlen }
+        }
+        dst[out] = 0x01u8
+        out += 1u64
+    }
+
+    out
+}
+
+/// Encode `src` into `dst` using an arbitrary `sentinel` byte (without writing a trailing sentinel).
+///
+/// Uses the zero-XOR fast path when `sentinel == 0x00`, and single-pass fused SIMD copy+XOR
+/// otherwise. Output is bit-for-bit identical to `cobs 0.5.1::encode_with_sentinel`.
+@overflow(wrap)
+pub fn encode_with_sentinel(src: [u8], mut dst: [u8], sentinel: u8) -> u64 fails { FramingError } {
+    if sentinel == 0u8 {
+        return encode(src, mut dst)?
+    }
+
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    if n == 0u64 {
+        if dlen < 1u64 {
+            fail .DestBufTooSmall { needed: 1u64, available: dlen }
+        }
+        dst[0u64] = 0x01u8 ^ sentinel
+        return 1u64
+    }
+
+    let pos: u64 = 0u64
+    let out: u64 = 0u64
+    let ended_on_zero: bool = false
+
+    while pos < n {
+        let rem: u64 = n - pos
+        let limit: u64 = if rem > COBS_MAX_BLOCK { pos + COBS_MAX_BLOCK } else { n }
+        let zero_pos: u64 = std.bytes.find_byte(src, pos, limit, 0u8)
+        let run: u64 = zero_pos - pos
+        let need: u64 = out + 1u64 + run
+        if need > dlen {
+            fail .DestBufTooSmall { needed: need, available: dlen }
+        }
+        dst[out] = (run + 1u64).to_u8() ^ sentinel
+        if run > 0u64 {
+            copy_xor_bytes(mut dst[out + 1u64..need], src[pos..zero_pos], sentinel)
+        }
+        out = need
+        if zero_pos < limit {
+            pos = zero_pos + 1u64
+            ended_on_zero = true
+        } else {
+            pos = limit
+            ended_on_zero = false
+        }
+    }
+
+    if ended_on_zero {
+        if out >= dlen {
+            fail .DestBufTooSmall { needed: out + 1u64, available: dlen }
+        }
+        dst[out] = 0x01u8 ^ sentinel
+        out += 1u64
+    }
+
+    out
+}
+
+/// Encode `src` into `dst` wrapped with leading and trailing `0x00` sentinel bytes.
+///
+/// Matches `cobs 0.5.1::try_encode_including_sentinels`.
+pub fn encode_including_sentinels(src: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    let dlen: u64 = dst.len()
+    if dlen < 3u64 {
+        fail .DestBufTooSmall { needed: 3u64, available: dlen }
+    }
+    dst[0u64] = 0x00u8
+    let enc_len: u64 = encode(src, mut dst[1u64..dlen - 1u64])?
+    dst[enc_len + 1u64] = 0x00u8
+    enc_len + 2u64
+}
+
+/// Encode `src` into a newly allocated `Vec<u8>` (standard COBS, no trailing sentinel).
+pub fn encode_vec(src: [u8]) -> Vec<u8> {
+    let cap: u64 = max_encoding_length(src.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = (try encode(src, mut buf.slice_mut(0u64, cap))).ok() ?? 0u64
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encode `src` into a newly allocated `Vec<u8>` using an arbitrary `sentinel`.
+pub fn encode_with_sentinel_vec(src: [u8], sentinel: u8) -> Vec<u8> {
+    let cap: u64 = max_encoding_length(src.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = (try encode_with_sentinel(src, mut buf.slice_mut(0u64, cap), sentinel)).ok() ?? 0u64
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encode `src` into a newly allocated `Vec<u8>` with leading and trailing `0x00` sentinels.
+pub fn encode_including_sentinels_vec(src: [u8]) -> Vec<u8> {
+    let cap: u64 = max_encoding_length(src.len()) + 2u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = (try encode_including_sentinels(src, mut buf.slice_mut(0u64, cap))).ok() ?? 0u64
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode a standard COBS frame (sentinel `0x00`) from `src` into `dst`.
+///
+/// Leading `0x00` bytes are skipped and the first terminating `0x00` (if present)
+/// ends the frame and is counted in `DecodeReport.parsed_size`, matching `cobs 0.5.1::decode`.
+@overflow(wrap)
+pub fn decode(src: [u8], mut dst: [u8]) -> DecodeReport fails { FramingError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .EmptyFrame
+    }
+
+    let start: u64 = 0u64
+    while start < slen && src[start] == 0u8 {
+        start += 1u64
+    }
+    if start == slen {
+        fail .InvalidFrame { decoded_bytes: 0u64 }
+    }
+
+    let end_pos: u64 = std.bytes.find_byte(src, start, slen, 0u8)
+    let parsed_size: u64 = if end_pos < slen { end_pos + 1u64 } else { slen }
+    let dlen: u64 = dst.len()
+
+    let si: u64 = start
+    let di: u64 = 0u64
+    while si < end_pos {
+        let code: u8 = src[si]
+        let run: u64 = (code - 1u8).to_u64()
+        si += 1u64
+        if si + run > end_pos {
+            let avail_run: u64 = end_pos - si
+            if di + avail_run > dlen {
+                fail .DestBufTooSmall { needed: di + avail_run, available: dlen }
+            }
+            fail .InvalidFrame { decoded_bytes: di + avail_run }
+        }
+        if run > 0u64 {
+            if di + run > dlen {
+                fail .DestBufTooSmall { needed: di + run, available: dlen }
+            }
+            let _ = std.slice.copy_bytes(mut dst[di..di + run], src[si..si + run])
+            si += run
+            di += run
+        }
+        if code != 0xFFu8 && si < end_pos {
+            if di >= dlen {
+                fail .DestBufTooSmall { needed: di + 1u64, available: dlen }
+            }
+            dst[di] = 0u8
+            di += 1u64
+        }
+    }
+
+    DecodeReport { parsed_size: parsed_size, frame_size: di }
+}
+
+/// Decode a COBS frame encoded with an arbitrary `sentinel` into `dst`, returning a `DecodeReport`.
+///
+/// Uses the zero-XOR fast path when `sentinel == 0x00`, and single-pass fused SIMD XOR copy
+/// when `sentinel != 0x00`.
+@overflow(wrap)
+pub fn decode_with_sentinel_report(src: [u8], mut dst: [u8], sentinel: u8) -> DecodeReport fails { FramingError } {
+    if sentinel == 0u8 {
+        return decode(src, mut dst)?
+    }
+
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .EmptyFrame
+    }
+
+    let start: u64 = 0u64
+    while start < slen && src[start] == sentinel {
+        start += 1u64
+    }
+    if start == slen {
+        fail .InvalidFrame { decoded_bytes: 0u64 }
+    }
+
+    let end_pos: u64 = std.bytes.find_byte(src, start, slen, sentinel)
+    let parsed_size: u64 = if end_pos < slen { end_pos + 1u64 } else { slen }
+    let dlen: u64 = dst.len()
+
+    let si: u64 = start
+    let di: u64 = 0u64
+    while si < end_pos {
+        let code: u8 = src[si] ^ sentinel
+        let run: u64 = (code - 1u8).to_u64()
+        si += 1u64
+        if si + run > end_pos {
+            let avail_run: u64 = end_pos - si
+            if di + avail_run > dlen {
+                fail .DestBufTooSmall { needed: di + avail_run, available: dlen }
+            }
+            fail .InvalidFrame { decoded_bytes: di + avail_run }
+        }
+        if run > 0u64 {
+            if di + run > dlen {
+                fail .DestBufTooSmall { needed: di + run, available: dlen }
+            }
+            copy_xor_bytes(mut dst[di..di + run], src[si..si + run], sentinel)
+            si += run
+            di += run
+        }
+        if code != 0xFFu8 && si < end_pos {
+            if di >= dlen {
+                fail .DestBufTooSmall { needed: di + 1u64, available: dlen }
+            }
+            dst[di] = 0u8
+            di += 1u64
+        }
+    }
+
+    DecodeReport { parsed_size: parsed_size, frame_size: di }
+}
+
+/// Decode a COBS frame encoded with an arbitrary `sentinel` into `dst`, returning the decoded length.
+@inline(always)
+pub fn decode_with_sentinel(src: [u8], mut dst: [u8], sentinel: u8) -> u64 fails { FramingError } {
+    decode_with_sentinel_report(src, mut dst, sentinel)?.frame_size
+}
+
+/// Decode a COBS frame in-place (sentinel `0x00`), returning both `parsed_size` and `frame_size`.
+///
+/// Matches `cobs 0.5.1::decode_in_place_report`: stops at the first `0x00` byte (if any),
+/// replacing the prefix `buf[0..frame_size]` with the decoded payload.
+@overflow(wrap)
+pub fn decode_in_place_report(mut buf: [u8]) -> DecodeReport fails { FramingError } {
+    let blen: u64 = buf.len()
+    if blen == 0u64 {
+        fail .EmptyFrame
+    }
+    let src_end: u64 = std.bytes.find_byte(buf, 0u64, blen, 0u8)
+    let si: u64 = 0u64
+    let di: u64 = 0u64
+
+    while si < src_end {
+        let code: u8 = buf[si]
+        let run: u64 = (code - 1u8).to_u64()
+        if si + 1u64 + run > src_end {
+            fail .InvalidFrame { decoded_bytes: di }
+        }
+        si += 1u64
+        if run > 0u64 {
+            std.slice.copy_within(mut buf, di, si, run)
+            si += run
+            di += run
+        }
+        if code != 0xFFu8 && si < src_end {
+            buf[di] = 0u8
+            di += 1u64
+        }
+    }
+
+    DecodeReport { parsed_size: si, frame_size: di }
+}
+
+/// Decode a COBS frame in-place (sentinel `0x00`), returning the decoded payload length.
+@inline(always)
+pub fn decode_in_place(mut buf: [u8]) -> u64 fails { FramingError } {
+    decode_in_place_report(mut buf)?.frame_size
+}
+
+/// Decode a COBS frame in-place using an arbitrary `sentinel`, returning the decoded payload length.
+pub fn decode_in_place_with_sentinel(mut buf: [u8], sentinel: u8) -> u64 fails { FramingError } {
+    if buf.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    if sentinel != 0u8 {
+        xor_in_place(mut buf, sentinel)
+    }
+    decode_in_place(mut buf)?
+}
+
+/// Decode a standard COBS frame into a newly allocated `Vec<u8>`.
+pub fn decode_vec(src: [u8]) -> Vec<u8> fails { FramingError } {
+    if src.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    let cap: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let rep: DecodeReport = decode(src, mut buf.slice_mut(0u64, cap))?
+    buf.truncate(rep.frame_size)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode a COBS frame with arbitrary `sentinel` into a newly allocated `Vec<u8>`.
+pub fn decode_with_sentinel_vec(src: [u8], sentinel: u8) -> Vec<u8> fails { FramingError } {
+    if src.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    let cap: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let n: u64 = decode_with_sentinel(src, mut buf.slice_mut(0u64, cap), sentinel)?
+    buf.truncate(n)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Zero-Alloc Encoder (`EncoderState` & `CobsEncoder`)
+// ---------------------------------------------------------------------------
+
+/// Low-level action returned by `EncoderState.push` for custom streaming buffers.
+@derive(Copy, Eq, Show)
+pub enum PushResult {
+    /// Append a single byte at the current write cursor.
+    AddSingle { byte: u8 }
+    /// Patch `dst[code_idx] = code` and advance the write cursor past the next placeholder.
+    ModifyFromStartAndSkip { code_idx: u64, code: u8 }
+    /// Patch `dst[code_idx] = code`, write `byte`, and prepare the next placeholder slot.
+    ModifyFromStartAndPushAndSkip { code_idx: u64, code: u8, byte: u8 }
+}
+
+/// Buffer-free COBS streaming encoder state machine (matching `cobs 0.5.1::EncoderState`).
+@derive(Copy, Eq, Show)
+pub struct EncoderState {
+    priv code_idx: u64
+    priv num_bt_sent: u8
+    priv offset_idx: u8
+}
+
+/// Create a fresh initial `EncoderState` assuming index `0` holds the initial code placeholder.
+@inline(always)
+pub fn EncoderState.new() -> EncoderState {
+    EncoderState { code_idx: 0u64, num_bt_sent: 1u8, offset_idx: 1u8 }
+}
+
+/// Advance the encoder state machine by one unencoded input byte.
+@inline(always)
+pub fn EncoderState.push(mut s: EncoderState, data: u8) -> PushResult {
+    if data == 0u8 {
+        let ret: PushResult = .ModifyFromStartAndSkip { code_idx: s.code_idx, code: s.num_bt_sent }
+        s.code_idx += s.offset_idx.to_u64()
+        s.num_bt_sent = 1u8
+        s.offset_idx = 1u8
+        ret
+    } else {
+        s.num_bt_sent += 1u8
+        s.offset_idx += 1u8
+        if s.num_bt_sent == 0xFFu8 {
+            let ret: PushResult = .ModifyFromStartAndPushAndSkip {
+                code_idx: s.code_idx,
+                code: s.num_bt_sent,
+                byte: data,
+            }
+            s.num_bt_sent = 1u8
+            s.code_idx += s.offset_idx.to_u64()
+            s.offset_idx = 1u8
+            ret
+        } else {
+            .AddSingle { byte: data }
+        }
+    }
+}
+
+/// Finalize the state machine, returning `(code_idx, final_code)` to patch into the output.
+@inline(always)
+pub fn EncoderState.finalize(s: EncoderState) -> (u64, u8) {
+    (s.code_idx, s.num_bt_sent)
+}
+
+/// Zero-allocation streaming COBS encoder writing incrementally into a caller-supplied `mut [u8]`.
+@derive(Copy, Eq, Show)
+pub struct CobsEncoder {
+    priv dest_idx: u64
+    priv state: EncoderState
+    priv might_be_done: bool
+    priv failed: bool
+}
+
+/// Create a new streaming `CobsEncoder`.
+@inline(always)
+pub fn CobsEncoder.new() -> CobsEncoder {
+    CobsEncoder {
+        dest_idx: 1u64,
+        state: EncoderState.new(),
+        might_be_done: false,
+        failed: false,
+    }
+}
+
+/// Reset the encoder to start encoding a fresh frame into a destination slice.
+@inline(always)
+pub fn CobsEncoder.reset(mut e: CobsEncoder) {
+    e.dest_idx = 1u64
+    e.state = EncoderState.new()
+    e.might_be_done = false
+    e.failed = false
+}
+
+/// Push a single unencoded byte into `dst`.
+pub fn CobsEncoder.push_byte(mut e: CobsEncoder, byte: u8, mut dst: [u8]) fails { FramingError } {
+    let one: [u8; 1] = [byte]
+    e.push(one, mut dst)?
+}
+
+/// Push a slice of unencoded bytes incrementally into `dst`.
+pub fn CobsEncoder.push(mut e: CobsEncoder, data: [u8], mut dst: [u8]) fails { FramingError } {
+    let dlen: u64 = dst.len()
+    if e.failed || dlen == 0u64 {
+        e.failed = true
+        fail .DestBufTooSmall { needed: 1u64, available: dlen }
+    }
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return
+    }
+    if e.might_be_done {
+        e.dest_idx += 1u64
+        e.might_be_done = false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let act: PushResult = e.state.push(data[i])
+        match act {
+            .AddSingle { byte } => {
+                if e.dest_idx >= dlen {
+                    e.failed = true
+                    fail .DestBufTooSmall { needed: e.dest_idx + 1u64, available: dlen }
+                }
+                dst[e.dest_idx] = byte
+            },
+            .ModifyFromStartAndSkip { code_idx, code } => {
+                if code_idx >= dlen || e.dest_idx >= dlen {
+                    e.failed = true
+                    let need: u64 = if code_idx >= e.dest_idx { code_idx + 1u64 } else { e.dest_idx + 1u64 }
+                    fail .DestBufTooSmall { needed: need, available: dlen }
+                }
+                dst[code_idx] = code
+            },
+            .ModifyFromStartAndPushAndSkip { code_idx, code, byte } => {
+                if code_idx >= dlen || e.dest_idx >= dlen {
+                    e.failed = true
+                    let need: u64 = if code_idx >= e.dest_idx { code_idx + 1u64 } else { e.dest_idx + 1u64 }
+                    fail .DestBufTooSmall { needed: need, available: dlen }
+                }
+                dst[code_idx] = code
+                dst[e.dest_idx] = byte
+                if i == n - 1u64 {
+                    e.might_be_done = true
+                } else {
+                    e.dest_idx += 1u64
+                }
+            },
+        }
+        e.dest_idx += 1u64
+        i += 1u64
+    }
+}
+
+/// Complete encoding the current frame into `dst` (without writing a trailing `0x00` sentinel).
+/// Returns the total encoded length in bytes.
+pub fn CobsEncoder.finalize(mut e: CobsEncoder, mut dst: [u8]) -> u64 fails { FramingError } {
+    let dlen: u64 = dst.len()
+    if e.failed || dlen == 0u64 {
+        fail .DestBufTooSmall { needed: 1u64, available: dlen }
+    }
+    let (idx, mval): (u64, u8) = e.state.finalize()
+    if idx < e.dest_idx {
+        if idx >= dlen {
+            fail .DestBufTooSmall { needed: idx + 1u64, available: dlen }
+        }
+        dst[idx] = mval
+    }
+    e.dest_idx
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Zero-Alloc Decoder (`DecoderState`, `CobsDecoder`, `CobsDecoderOwned`)
+// ---------------------------------------------------------------------------
+
+/// Internal state of a byte-by-byte streaming COBS decoder.
+@derive(Copy, Eq, Show)
+pub enum DecoderState {
+    /// Waiting for the first non-zero overhead byte of a frame.
+    Idle
+    /// Reading `remaining` data bytes; when `remaining == 0`, next non-zero starts a zero-separated run.
+    Grab { remaining: u8 }
+    /// Reading `remaining` data bytes of a `0xFF` chain block (no implicit zero after block).
+    GrabChain { remaining: u8 }
+}
+
+/// Single-byte step outcome produced by `DecoderState.feed`.
+@derive(Copy, Eq, Show)
+pub enum DecodeStep {
+    /// Byte consumed with no payload byte emitted yet.
+    NoData
+    /// A new COBS frame started (caller should reset its output write cursor to `0`).
+    DataStart
+    /// Terminating `0x00` received at a valid block boundary; frame is complete.
+    DataComplete
+    /// Append `byte` to the decoded frame output buffer.
+    DataContinue { byte: u8 }
+}
+
+/// Advance a `DecoderState` by one incoming encoded byte (sentinel `0x00` completes frames).
+pub fn DecoderState.feed(mut s: DecoderState, data: u8) -> DecodeStep fails { FramingError } {
+    match s {
+        .Grab { remaining } => {
+            if remaining > 0u8 && data > 0u8 {
+                s = .Grab { remaining: remaining - 1u8 }
+                .DataContinue { byte: data }
+            } else if remaining == 0u8 {
+                if data == 0x00u8 {
+                    s = .Idle
+                    .DataComplete
+                } else if data == 0xFFu8 {
+                    s = .GrabChain { remaining: 0xFEu8 }
+                    .DataContinue { byte: 0x00u8 }
+                } else {
+                    s = .Grab { remaining: data - 1u8 }
+                    .DataContinue { byte: 0x00u8 }
+                }
+            } else {
+                s = .Idle
+                fail .InvalidFrame { decoded_bytes: 0u64 }
+            }
+        },
+        .GrabChain { remaining } => {
+            if remaining > 0u8 && data > 0u8 {
+                s = .GrabChain { remaining: remaining - 1u8 }
+                .DataContinue { byte: data }
+            } else if remaining == 0u8 {
+                if data == 0x00u8 {
+                    s = .Idle
+                    .DataComplete
+                } else if data == 0xFFu8 {
+                    s = .GrabChain { remaining: 0xFEu8 }
+                    .NoData
+                } else {
+                    s = .Grab { remaining: data - 1u8 }
+                    .NoData
+                }
+            } else {
+                s = .Idle
+                fail .InvalidFrame { decoded_bytes: 0u64 }
+            }
+        },
+        .Idle => {
+            if data == 0x00u8 {
+                .NoData
+            } else if data == 0xFFu8 {
+                s = .GrabChain { remaining: 0xFEu8 }
+                .DataStart
+            } else {
+                s = .Grab { remaining: data - 1u8 }
+                .DataStart
+            }
+        },
+    }
+}
+
+/// Zero-allocation streaming COBS decoder writing into a caller-supplied `mut [u8]`.
+///
+/// Recovers automatically to `Idle` on frame completion or framing errors so subsequent
+/// sentinel-delimited packets in a noisy serial stream decode cleanly.
+@derive(Copy, Eq, Show)
+pub struct CobsDecoder {
+    priv dest_idx: u64
+    priv state: DecoderState
+}
+
+/// Create a fresh `CobsDecoder` in the `Idle` state.
+@inline(always)
+pub fn CobsDecoder.new() -> CobsDecoder {
+    CobsDecoder { dest_idx: 0u64, state: .Idle }
+}
+
+/// Reset the streaming decoder state machine back to `Idle`.
+@inline(always)
+pub fn CobsDecoder.reset(mut d: CobsDecoder) {
+    d.dest_idx = 0u64
+    d.state = .Idle
+}
+
+/// Number of decoded bytes written for the current (or most recently completed) frame.
+@inline(always)
+pub fn CobsDecoder.decoded_len(d: CobsDecoder) -> u64 {
+    d.dest_idx
+}
+
+/// Feed a single encoded byte into `d`, writing decoded bytes into `dst`.
+///
+/// Returns `.Some(frame_size)` when a terminating `0x00` completes a valid frame,
+/// `.None` when more bytes are needed, or fails with `FramingError`.
+pub fn CobsDecoder.feed(mut d: CobsDecoder, data: u8, mut dst: [u8]) -> Option<u64> fails { FramingError } {
+    let step: DecodeStep = d.state.feed(data) catch {
+        FramingError.InvalidFrame { .. } => fail .InvalidFrame { decoded_bytes: d.dest_idx },
+        _ => ?,
+    }
+    match step {
+        .NoData => .None,
+        .DataStart => {
+            d.dest_idx = 0u64
+            .None
+        },
+        .DataContinue { byte } => {
+            if d.dest_idx >= dst.len() {
+                fail .DestBufTooSmall { needed: d.dest_idx + 1u64, available: dst.len() }
+            }
+            dst[d.dest_idx] = byte
+            d.dest_idx += 1u64
+            .None
+        },
+        .DataComplete => .Some(d.dest_idx),
+    }
+}
+
+/// Push a slice of encoded bytes into `d`, stopping as soon as a complete frame finishes.
+///
+/// Returns `.Some(DecodeReport { parsed_size, frame_size })` where `parsed_size` is the
+/// number of bytes consumed from `data`, so the caller can feed `data[parsed_size..]` next.
+pub fn CobsDecoder.push(mut d: CobsDecoder, data: [u8], mut dst: [u8]) -> Option<DecodeReport> fails { FramingError } {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        if d.feed(data[i], mut dst)? is .Some(frame_size) {
+            return .Some(DecodeReport { parsed_size: i + 1u64, frame_size: frame_size })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Streaming COBS decoder owning a single pre-allocated output buffer (`0` runtime allocations
+/// during `feed` / `push`, matching `cobs 0.5.1::CobsDecoderOwned`).
+pub struct CobsDecoderOwned {
+    priv buf: std.bytes.Bytes
+    priv inner: CobsDecoder
+}
+
+/// Allocate a `CobsDecoderOwned` with a fixed `dest_buf_size`-byte decode buffer.
+pub fn CobsDecoderOwned.new(dest_buf_size: u64) -> CobsDecoderOwned {
+    CobsDecoderOwned {
+        buf: std.bytes.Bytes.zeroed(dest_buf_size),
+        inner: CobsDecoder.new(),
+    }
+}
+
+/// Reset the owned decoder state machine without reallocating.
+@inline(always)
+pub fn CobsDecoderOwned.reset(mut d: CobsDecoderOwned) {
+    d.inner.reset()
+}
+
+/// Feed a single byte into the owned decoder.
+pub fn CobsDecoderOwned.feed(mut d: CobsDecoderOwned, data: u8) -> Option<u64> fails { FramingError } {
+    let cap: u64 = d.buf.len()
+    d.inner.feed(data, mut d.buf.slice_mut(0u64, cap))?
+}
+
+/// Push a slice of bytes into the owned decoder.
+pub fn CobsDecoderOwned.push(mut d: CobsDecoderOwned, data: [u8]) -> Option<DecodeReport> fails { FramingError } {
+    let cap: u64 = d.buf.len()
+    d.inner.push(data, mut d.buf.slice_mut(0u64, cap))?
+}
+
+/// Borrow the full underlying destination buffer slice.
+@inline(always)
+pub fn CobsDecoderOwned.dest(d: CobsDecoderOwned) -> [u8] {
+    d.buf.view_of()
+}
+
+/// Borrow the decoded bytes of the most recently completed frame (`0..decoded_len`).
+@inline(always)
+pub fn CobsDecoderOwned.frame(d: CobsDecoderOwned) -> [u8] {
+    d.buf.view_range(0u64, d.inner.decoded_len())
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Concatenated COBS Frame Stream Iterator (`CobsFrameIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over sentinel-delimited COBS frames in a contiguous byte stream.
+@derive(Copy, Eq)
+pub struct CobsFrameIter {
+    pub data: [u8]
+    pub pos: u64
+    pub sentinel: u8
+}
+
+/// Create a `CobsFrameIter` using the standard `0x00` sentinel.
+@inline(always)
+pub fn CobsFrameIter.new(data: [u8]) -> CobsFrameIter {
+    CobsFrameIter { data: data, pos: 0u64, sentinel: COBS_DEFAULT_SENTINEL }
+}
+
+/// Create a `CobsFrameIter` using a custom `sentinel` byte.
+@inline(always)
+pub fn CobsFrameIter.with_sentinel(data: [u8], sentinel: u8) -> CobsFrameIter {
+    CobsFrameIter { data: data, pos: 0u64, sentinel: sentinel }
+}
+
+/// Return the remaining unconsumed bytes in the stream.
+@inline(always)
+pub fn CobsFrameIter.remaining(it: CobsFrameIter) -> [u8] {
+    it.data[it.pos..it.data.len()]
+}
+
+/// Yield the next non-empty raw COBS-encoded frame slice (excluding sentinels), or `.None` at EOF.
+///
+/// Consecutive sentinel bytes are skipped cleanly (zero allocations, SIMD `find_byte`).
+pub fn CobsFrameIter.next_raw(mut it: CobsFrameIter) -> Option<[u8]> {
+    let total: u64 = it.data.len()
+    let p: u64 = it.pos
+    while p < total && it.data[p] == it.sentinel {
+        p += 1u64
+    }
+    if p >= total {
+        it.pos = total
+        return .None
+    }
+    let end_pos: u64 = std.bytes.find_byte(it.data, p, total, it.sentinel)
+    let raw: [u8] = it.data[p..end_pos]
+    it.pos = if end_pos < total { end_pos + 1u64 } else { total }
+    .Some(raw)
+}
+
+/// Decode the next sentinel-delimited COBS frame directly into `dst`, returning `.Some(frame_size)`.
+pub fn CobsFrameIter.next_decoded(mut it: CobsFrameIter, mut dst: [u8]) -> Option<u64> fails { FramingError } {
+    let .Some(raw) = it.next_raw() else { return .None }
+    let n: u64 = decode_with_sentinel(raw, mut dst, it.sentinel)?
+    .Some(n)
+}

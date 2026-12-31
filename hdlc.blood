@@ -1,0 +1,397 @@
+/// HDLC / PPP Asynchronous Framing (RFC 1662) with CRC-16/X-25 Frame Check Sequence.
+///
+/// Uses flag octet `0x7E`, control escape `0x7D`, XOR complement mask `0x20`,
+/// reflected CRC-16 polynomial `0x8408` (initial `0xFFFF`, final XOR `0xFFFF`,
+/// good verification residue `0xF0B8`), and SIMD `std.bytes.find_byte2` bulk copy.
+namespace cobs_framing
+
+/// HDLC / PPP Flag Sequence octet (`0x7E`).
+pub const HDLC_FLAG: u8 = 0x7Eu8
+
+/// HDLC / PPP Control Escape octet (`0x7D`).
+pub const HDLC_ESC: u8 = 0x7Du8
+
+/// HDLC / PPP escape complement mask (`0x20`).
+pub const HDLC_XOR: u8 = 0x20u8
+
+/// Initial value for RFC 1662 16-bit FCS calculation.
+pub const HDLC_FCS_INIT: u16 = 0xFFFFu16
+
+/// Good final FCS residue when updated across payload + 2-byte little-endian FCS.
+pub const HDLC_FCS_GOOD: u16 = 0xF0B8u16
+
+/// 256-entry reflected lookup table for CRC-16/X-25 (polynomial `0x8408`, RFC 1662 Appendix C.2).
+priv const HDLC_CRC16_TABLE: [u16; 256] = [
+    0x0000u16, 0x1189u16, 0x2312u16, 0x329Bu16, 0x4624u16, 0x57ADu16, 0x6536u16, 0x74BFu16,
+    0x8C48u16, 0x9DC1u16, 0xAF5Au16, 0xBED3u16, 0xCA6Cu16, 0xDBE5u16, 0xE97Eu16, 0xF8F7u16,
+    0x1081u16, 0x0108u16, 0x3393u16, 0x221Au16, 0x56A5u16, 0x472Cu16, 0x75B7u16, 0x643Eu16,
+    0x9CC9u16, 0x8D40u16, 0xBFDBu16, 0xAE52u16, 0xDAEDu16, 0xCB64u16, 0xF9FFu16, 0xE876u16,
+    0x2102u16, 0x308Bu16, 0x0210u16, 0x1399u16, 0x6726u16, 0x76AFu16, 0x4434u16, 0x55BDu16,
+    0xAD4Au16, 0xBCC3u16, 0x8E58u16, 0x9FD1u16, 0xEB6Eu16, 0xFAE7u16, 0xC87Cu16, 0xD9F5u16,
+    0x3183u16, 0x200Au16, 0x1291u16, 0x0318u16, 0x77A7u16, 0x662Eu16, 0x54B5u16, 0x453Cu16,
+    0xBDCBu16, 0xAC42u16, 0x9ED9u16, 0x8F50u16, 0xFBEFu16, 0xEA66u16, 0xD8FDu16, 0xC974u16,
+    0x4204u16, 0x538Du16, 0x6116u16, 0x709Fu16, 0x0420u16, 0x15A9u16, 0x2732u16, 0x36BBu16,
+    0xCE4Cu16, 0xDFC5u16, 0xED5Eu16, 0xFCD7u16, 0x8868u16, 0x99E1u16, 0xAB7Au16, 0xBAF3u16,
+    0x5285u16, 0x430Cu16, 0x7197u16, 0x601Eu16, 0x14A1u16, 0x0528u16, 0x37B3u16, 0x263Au16,
+    0xDECDu16, 0xCF44u16, 0xFDDFu16, 0xEC56u16, 0x98E9u16, 0x8960u16, 0xBBFBu16, 0xAA72u16,
+    0x6306u16, 0x728Fu16, 0x4014u16, 0x519Du16, 0x2522u16, 0x34ABu16, 0x0630u16, 0x17B9u16,
+    0xEF4Eu16, 0xFEC7u16, 0xCC5Cu16, 0xDDD5u16, 0xA96Au16, 0xB8E3u16, 0x8A78u16, 0x9BF1u16,
+    0x7387u16, 0x620Eu16, 0x5095u16, 0x411Cu16, 0x35A3u16, 0x242Au16, 0x16B1u16, 0x0738u16,
+    0xFFCFu16, 0xEE46u16, 0xDCDDu16, 0xCD54u16, 0xB9EBu16, 0xA862u16, 0x9AF9u16, 0x8B70u16,
+    0x8408u16, 0x9581u16, 0xA71Au16, 0xB693u16, 0xC22Cu16, 0xD3A5u16, 0xE13Eu16, 0xF0B7u16,
+    0x0840u16, 0x19C9u16, 0x2B52u16, 0x3ADBu16, 0x4E64u16, 0x5FEDu16, 0x6D76u16, 0x7CFFu16,
+    0x9489u16, 0x8500u16, 0xB79Bu16, 0xA612u16, 0xD2ADu16, 0xC324u16, 0xF1BFu16, 0xE036u16,
+    0x18C1u16, 0x0948u16, 0x3BD3u16, 0x2A5Au16, 0x5EE5u16, 0x4F6Cu16, 0x7DF7u16, 0x6C7Eu16,
+    0xA50Au16, 0xB483u16, 0x8618u16, 0x9791u16, 0xE32Eu16, 0xF2A7u16, 0xC03Cu16, 0xD1B5u16,
+    0x2942u16, 0x38CBu16, 0x0A50u16, 0x1BD9u16, 0x6F66u16, 0x7EEFu16, 0x4C74u16, 0x5DFDu16,
+    0xB58Bu16, 0xA402u16, 0x9699u16, 0x8710u16, 0xF3AFu16, 0xE226u16, 0xD0BDu16, 0xC134u16,
+    0x39C3u16, 0x284Au16, 0x1AD1u16, 0x0B58u16, 0x7FE7u16, 0x6E6Eu16, 0x5CF5u16, 0x4D7Cu16,
+    0xC60Cu16, 0xD785u16, 0xE51Eu16, 0xF497u16, 0x8028u16, 0x91A1u16, 0xA33Au16, 0xB2B3u16,
+    0x4A44u16, 0x5BCDu16, 0x6956u16, 0x78DFu16, 0x0C60u16, 0x1DE9u16, 0x2F72u16, 0x3EFBu16,
+    0xD68Du16, 0xC704u16, 0xF59Fu16, 0xE416u16, 0x90A9u16, 0x8120u16, 0xB3BBu16, 0xA232u16,
+    0x5AC5u16, 0x4B4Cu16, 0x79D7u16, 0x685Eu16, 0x1CE1u16, 0x0D68u16, 0x3FF3u16, 0x2E7Au16,
+    0xE70Eu16, 0xF687u16, 0xC41Cu16, 0xD595u16, 0xA12Au16, 0xB0A3u16, 0x8238u16, 0x93B1u16,
+    0x6B46u16, 0x7ACFu16, 0x4854u16, 0x59DDu16, 0x2D62u16, 0x3CEBu16, 0x0E70u16, 0x1FF9u16,
+    0xF78Fu16, 0xE606u16, 0xD49Du16, 0xC514u16, 0xB1ABu16, 0xA022u16, 0x92B9u16, 0x8330u16,
+    0x7BC7u16, 0x6A4Eu16, 0x58D5u16, 0x495Cu16, 0x3DE3u16, 0x2C6Au16, 0x1EF1u16, 0x0F78u16,
+]
+
+/// Update a running RFC 1662 CRC-16/X-25 accumulator with one byte.
+@inline(always)
+@overflow(wrap)
+priv fn fcs16_step(crc: u16, byte: u8) -> u16 {
+    let idx: u64 = ((crc ^ byte.to_u16()) & 0x00FFu16).to_u64()
+    (crc >> 8u16) ^ HDLC_CRC16_TABLE[idx]
+}
+
+/// Update a running RFC 1662 CRC-16/X-25 accumulator across `data`.
+@overflow(wrap)
+pub fn hdlc_fcs16_update(crc0: u16, data: [u8]) -> u16 {
+    let crc: u16 = crc0
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        crc = fcs16_step(crc, data[i])
+        i += 1u64
+    }
+    crc
+}
+
+/// Compute the RFC 1662 CRC-16/X-25 Frame Check Sequence for `data`.
+///
+/// Standard check vector: `hdlc_fcs16("123456789") == 0x906E`.
+@inline(always)
+pub fn hdlc_fcs16(data: [u8]) -> u16 {
+    hdlc_fcs16_update(HDLC_FCS_INIT, data) ^ 0xFFFFu16
+}
+
+/// Verify that `data_with_fcs` ends with a valid 2-byte little-endian RFC 1662 FCS (`0xF0B8` residue).
+@inline(always)
+pub fn hdlc_fcs16_verify(data_with_fcs: [u8]) -> bool {
+    if data_with_fcs.len() < 2u64 {
+        return false
+    }
+    hdlc_fcs16_update(HDLC_FCS_INIT, data_with_fcs) == HDLC_FCS_GOOD
+}
+
+/// Worst-case HDLC encoded size (without FCS): leading/trailing `0x7E` + every byte escaped.
+@inline(always)
+pub fn hdlc_max_encoding_length(source_len: u64) -> u64 {
+    source_len * 2u64 + 2u64
+}
+
+/// Worst-case HDLC encoded size with 2-byte FCS appended.
+@inline(always)
+pub fn hdlc_max_encoding_length_with_fcs(source_len: u64) -> u64 {
+    (source_len + 2u64) * 2u64 + 2u64
+}
+
+/// Escape `src` bytes into `dst` starting at `out0`, escaping `0x7E` and `0x7D` via XOR `0x20`.
+@overflow(wrap)
+priv fn hdlc_escape_bytes(src: [u8], mut dst: [u8], out0: u64) -> u64 fails { FramingError } {
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    let pos: u64 = 0u64
+    let out: u64 = out0
+
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte2(src, pos, n, HDLC_FLAG, HDLC_ESC)
+        let run: u64 = hit - pos
+        if run > 0u64 {
+            if out + run > dlen {
+                fail .DestBufTooSmall { needed: out + run, available: dlen }
+            }
+            let _ = std.slice.copy_bytes(mut dst[out..out + run], src[pos..hit])
+            out += run
+        }
+        if hit < n {
+            if out + 2u64 > dlen {
+                fail .DestBufTooSmall { needed: out + 2u64, available: dlen }
+            }
+            dst[out] = HDLC_ESC
+            dst[out + 1u64] = src[hit] ^ HDLC_XOR
+            out += 2u64
+            pos = hit + 1u64
+        } else {
+            pos = n
+        }
+    }
+    out
+}
+
+/// Encode `src` into an RFC 1662 HDLC frame (`0x7E` + escaped payload + `0x7E`, without FCS).
+pub fn hdlc_encode(src: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    if dst.len() < 2u64 {
+        fail .DestBufTooSmall { needed: 2u64, available: dst.len() }
+    }
+    dst[0u64] = HDLC_FLAG
+    let out: u64 = hdlc_escape_bytes(src, mut dst, 1u64)?
+    if out >= dst.len() {
+        fail .DestBufTooSmall { needed: out + 1u64, available: dst.len() }
+    }
+    dst[out] = HDLC_FLAG
+    out + 1u64
+}
+
+/// Encode `src` into an RFC 1662 HDLC frame with a 16-bit CRC-16/X-25 FCS appended in little-endian.
+pub fn hdlc_encode_with_fcs(src: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    if dst.len() < 4u64 {
+        fail .DestBufTooSmall { needed: 4u64, available: dst.len() }
+    }
+    let fcs: u16 = hdlc_fcs16(src)
+    let fcs_bytes: [u8; 2] = [(fcs & 0x00FFu16).to_u8(), (fcs >> 8u16).to_u8()]
+    dst[0u64] = HDLC_FLAG
+    let out1: u64 = hdlc_escape_bytes(src, mut dst, 1u64)?
+    let out2: u64 = hdlc_escape_bytes(fcs_bytes, mut dst, out1)?
+    if out2 >= dst.len() {
+        fail .DestBufTooSmall { needed: out2 + 1u64, available: dst.len() }
+    }
+    dst[out2] = HDLC_FLAG
+    out2 + 1u64
+}
+
+/// Decode one RFC 1662 HDLC frame (without FCS verification) from `src` into `dst`.
+///
+/// Leading `0x7E` flags are skipped; a closing `0x7E` terminates the frame and is counted
+/// in `DecodeReport.parsed_size`. A `0x7D 0x7E` abort sequence fails with `InvalidEscape`.
+@overflow(wrap)
+pub fn hdlc_decode(src: [u8], mut dst: [u8]) -> DecodeReport fails { FramingError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .EmptyFrame
+    }
+    let si: u64 = 0u64
+    while si < slen && src[si] == HDLC_FLAG {
+        si += 1u64
+    }
+    if si == slen {
+        fail .EmptyFrame
+    }
+
+    let dlen: u64 = dst.len()
+    let di: u64 = 0u64
+    while si < slen {
+        let hit: u64 = std.bytes.find_byte2(src, si, slen, HDLC_FLAG, HDLC_ESC)
+        let run: u64 = hit - si
+        if run > 0u64 {
+            if di + run > dlen {
+                fail .DestBufTooSmall { needed: di + run, available: dlen }
+            }
+            let _ = std.slice.copy_bytes(mut dst[di..di + run], src[si..hit])
+            di += run
+        }
+        if hit == slen {
+            si = slen
+            break
+        }
+        let b: u8 = src[hit]
+        if b == HDLC_FLAG {
+            return DecodeReport { parsed_size: hit + 1u64, frame_size: di }
+        }
+        // b == HDLC_ESC
+        if hit + 1u64 >= slen {
+            fail .UnexpectedEnd { at: hit }
+        }
+        let next_b: u8 = src[hit + 1u64]
+        if next_b == HDLC_FLAG {
+            fail .InvalidEscape { byte: next_b, at: hit + 1u64 }
+        }
+        if di >= dlen {
+            fail .DestBufTooSmall { needed: di + 1u64, available: dlen }
+        }
+        dst[di] = next_b ^ HDLC_XOR
+        di += 1u64
+        si = hit + 2u64
+    }
+
+    DecodeReport { parsed_size: si, frame_size: di }
+}
+
+/// Decode one RFC 1662 HDLC frame, verify its trailing 16-bit CRC-16/X-25 FCS, and strip the FCS.
+///
+/// Uses a 2-byte rolling window so `dst` only needs capacity for the payload bytes (not `+ 2`)
+/// and performs zero heap allocations.
+@overflow(wrap)
+pub fn hdlc_decode_with_fcs(src: [u8], mut dst: [u8]) -> DecodeReport fails { FramingError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .EmptyFrame
+    }
+    let si: u64 = 0u64
+    while si < slen && src[si] == HDLC_FLAG {
+        si += 1u64
+    }
+    if si == slen {
+        fail .EmptyFrame
+    }
+
+    let dlen: u64 = dst.len()
+    let di: u64 = 0u64
+    let held: u64 = 0u64
+    let h0: u8 = 0u8
+    let h1: u8 = 0u8
+    let crc: u16 = HDLC_FCS_INIT
+    let parsed_size: u64 = slen
+
+    while si < slen {
+        let b: u8 = src[si]
+        if b == HDLC_FLAG {
+            parsed_size = si + 1u64
+            break
+        }
+        let val: u8 = if b == HDLC_ESC {
+            if si + 1u64 >= slen {
+                fail .UnexpectedEnd { at: si }
+            }
+            let nb: u8 = src[si + 1u64]
+            if nb == HDLC_FLAG {
+                fail .InvalidEscape { byte: nb, at: si + 1u64 }
+            }
+            si += 2u64
+            nb ^ HDLC_XOR
+        } else {
+            si += 1u64
+            b
+        }
+
+        crc = fcs16_step(crc, val)
+        if held == 0u64 {
+            h0 = val
+            held = 1u64
+        } else if held == 1u64 {
+            h1 = val
+            held = 2u64
+        } else {
+            if di >= dlen {
+                fail .DestBufTooSmall { needed: di + 1u64, available: dlen }
+            }
+            dst[di] = h0
+            di += 1u64
+            h0 = h1
+            h1 = val
+        }
+    }
+
+    if held < 2u64 {
+        fail .FrameTooShort { needed: 2u64, available: held }
+    }
+    if crc != HDLC_FCS_GOOD {
+        let actual: u16 = h0.to_u16() | (h1.to_u16() << 8u16)
+        let expected: u16 = hdlc_fcs16(dst[0u64..di])
+        fail .BadFcs { expected: expected, actual: actual }
+    }
+
+    DecodeReport { parsed_size: parsed_size, frame_size: di }
+}
+
+/// Encode `src` into an HDLC frame (no FCS) in a newly allocated `Vec<u8>`.
+pub fn hdlc_encode_vec(src: [u8]) -> Vec<u8> {
+    let cap: u64 = hdlc_max_encoding_length(src.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = (try hdlc_encode(src, mut buf.slice_mut(0u64, cap))).ok() ?? 0u64
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encode `src` into an HDLC frame with CRC-16/X-25 FCS in a newly allocated `Vec<u8>`.
+pub fn hdlc_encode_with_fcs_vec(src: [u8]) -> Vec<u8> {
+    let cap: u64 = hdlc_max_encoding_length_with_fcs(src.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = (try hdlc_encode_with_fcs(src, mut buf.slice_mut(0u64, cap))).ok() ?? 0u64
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode an HDLC frame (no FCS) into a newly allocated `Vec<u8>`.
+pub fn hdlc_decode_vec(src: [u8]) -> Vec<u8> fails { FramingError } {
+    if src.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    let cap: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let rep: DecodeReport = hdlc_decode(src, mut buf.slice_mut(0u64, cap))?
+    buf.truncate(rep.frame_size)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode and FCS-verify an HDLC frame into a newly allocated `Vec<u8>`.
+pub fn hdlc_decode_with_fcs_vec(src: [u8]) -> Vec<u8> fails { FramingError } {
+    if src.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    let cap: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let rep: DecodeReport = hdlc_decode_with_fcs(src, mut buf.slice_mut(0u64, cap))?
+    buf.truncate(rep.frame_size)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Zero-allocation iterator over `0x7E`-delimited HDLC frames in a contiguous stream.
+@derive(Copy, Eq)
+pub struct HdlcFrameIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a new `HdlcFrameIter` positioned at offset `0`.
+@inline(always)
+pub fn HdlcFrameIter.new(data: [u8]) -> HdlcFrameIter {
+    HdlcFrameIter { data: data, pos: 0u64 }
+}
+
+/// Return the unconsumed remainder of the stream.
+@inline(always)
+pub fn HdlcFrameIter.remaining(it: HdlcFrameIter) -> [u8] {
+    it.data[it.pos..it.data.len()]
+}
+
+/// Yield the next non-empty raw HDLC frame slice (between `0x7E` flags), or `.None` at EOF.
+pub fn HdlcFrameIter.next_raw(mut it: HdlcFrameIter) -> Option<[u8]> {
+    let total: u64 = it.data.len()
+    let p: u64 = it.pos
+    while p < total && it.data[p] == HDLC_FLAG {
+        p += 1u64
+    }
+    if p >= total {
+        it.pos = total
+        return .None
+    }
+    let end_pos: u64 = std.bytes.find_byte(it.data, p, total, HDLC_FLAG)
+    let raw: [u8] = it.data[p..end_pos]
+    it.pos = if end_pos < total { end_pos + 1u64 } else { total }
+    .Some(raw)
+}
+
+/// Decode the next HDLC frame (without FCS) into `dst`, returning `.Some(frame_size)`.
+pub fn HdlcFrameIter.next_decoded(mut it: HdlcFrameIter, mut dst: [u8]) -> Option<u64> fails { FramingError } {
+    let .Some(raw) = it.next_raw() else { return .None }
+    let rep: DecodeReport = hdlc_decode(raw, mut dst)?
+    .Some(rep.frame_size)
+}
+
+/// Decode and FCS-verify the next HDLC frame into `dst`, returning `.Some(frame_size)`.
+pub fn HdlcFrameIter.next_decoded_with_fcs(mut it: HdlcFrameIter, mut dst: [u8]) -> Option<u64> fails { FramingError } {
+    let .Some(raw) = it.next_raw() else { return .None }
+    let rep: DecodeReport = hdlc_decode_with_fcs(raw, mut dst)?
+    .Some(rep.frame_size)
+}

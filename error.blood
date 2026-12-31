@@ -1,0 +1,47 @@
+/// Error types and decode reports for serial packet framing codecs
+/// (COBS, COBS/R, SLIP, HDLC/PPP, and KISS).
+namespace cobs_framing
+
+/// Errors returned by framing encoders and decoders.
+@derive(Copy, Eq, Show)
+pub enum FramingError {
+    /// Input slice was empty or contained only leading delimiter bytes.
+    EmptyFrame
+    /// Destination slice buffer did not have enough space for the encoded or decoded output.
+    DestBufTooSmall { needed: u64, available: u64 }
+    /// Input COBS or COBS/R frame violated block-length invariants (e.g. unexpected sentinel or truncation).
+    InvalidFrame { decoded_bytes: u64 }
+    /// Encountered an unrecognized byte following an escape octet (SLIP, HDLC, or KISS).
+    InvalidEscape { byte: u8, at: u64 }
+    /// Frame ended immediately after an escape octet without the escaped payload byte.
+    UnexpectedEnd { at: u64 }
+    /// HDLC / PPP 16-bit Frame Check Sequence (CRC-16/X-25) verification failed.
+    BadFcs { expected: u16, actual: u16 }
+    /// KISS TNC port nibble exceeded the 4-bit range (`0..=15`).
+    InvalidKissPort { port: u8 }
+    /// KISS TNC command nibble exceeded the 4-bit range (`0..=15`).
+    InvalidKissCommand { command: u8 }
+    /// Frame payload was shorter than required (e.g. HDLC FCS frame with fewer than 2 bytes).
+    FrameTooShort { needed: u64, available: u64 }
+}
+
+/// Summary of source bytes consumed and decoded payload bytes written during frame decoding.
+@derive(Copy, Eq, Show)
+pub struct DecodeReport {
+    /// Total number of encoded source bytes consumed (including delimiters when present).
+    pub parsed_size: u64
+    /// Number of decoded payload bytes written into the destination buffer.
+    pub frame_size: u64
+}
+
+/// Return the number of encoded source bytes consumed.
+@inline(always)
+pub fn DecodeReport.parsed_size(r: DecodeReport) -> u64 {
+    r.parsed_size
+}
+
+/// Return the decoded payload length in bytes.
+@inline(always)
+pub fn DecodeReport.frame_size(r: DecodeReport) -> u64 {
+    r.frame_size
+}

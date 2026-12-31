@@ -1,0 +1,23 @@
+/// Pure Blood zero-allocation embedded serial packet framing suite:
+/// - COBS (Consistent Overhead Byte Stuffing, Cheshire & Baker 1999) with 100% parity
+///   with `cobs 0.5.1`: SIMD `std.bytes.find_byte` + `std.slice.copy_bytes` block codec,
+///   arbitrary sentinel XOR fast paths, sentinel-wrapped frames, in-place decoding,
+///   streaming `EncoderState` / `CobsEncoder` / `DecoderState` / `CobsDecoder` /
+///   `CobsDecoderOwned`, and zero-alloc `CobsFrameIter`.
+/// - COBS/R (COBS Reduced, Cheshire / Fortier): 1-byte overhead reduction when final
+///   byte >= code (`encode_r`, `decode_r`, `decode_r_in_place`, `encode_r_vec`, `decode_r_vec`).
+/// - SLIP (RFC 1055): `slip_encode`, `slip_encode_double_end`, `slip_decode`,
+///   `slip_decode_in_place`, and zero-alloc `SlipFrameIter`.
+/// - HDLC / PPP Asynchronous Framing (RFC 1662): `hdlc_encode`, `hdlc_decode`,
+///   CRC-16/X-25 FCS (`0x8408` / `0xF0B8` check), `hdlc_encode_with_fcs`,
+///   `hdlc_decode_with_fcs`, and zero-alloc `HdlcFrameIter`.
+/// - KISS (Amateur Radio / AX.25 TNC): `KissHeader` (4-bit port + 4-bit command),
+///   `kiss_encode`, `kiss_decode`, and zero-alloc `KissFrameIter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "cobs_framing"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

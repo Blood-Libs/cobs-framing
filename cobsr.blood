@@ -1,0 +1,219 @@
+/// COBS/R (Consistent Overhead Byte Stuffing — Reduced, Cheshire / Fortier).
+///
+/// Identical to standard COBS except for the final non-zero block: when the final byte
+/// of the payload is `>= code` (the overhead byte that would normally precede that block),
+/// that final payload byte replaces the code byte and is omitted from the tail, saving
+/// 1 byte (yielding 0-byte overhead for many single-block payloads).
+namespace cobs_framing
+
+/// Maximum encoded length for COBS/R (worst-case matches standard COBS).
+@inline(always)
+pub fn max_encoding_length_r(source_len: u64) -> u64 {
+    max_encoding_length(source_len)
+}
+
+/// Encode `src` into `dst` using COBS/R (without writing a trailing `0x00` sentinel).
+///
+/// Returns the number of bytes written to `dst`.
+@overflow(wrap)
+pub fn encode_r(src: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    if n == 0u64 {
+        if dlen < 1u64 {
+            fail .DestBufTooSmall { needed: 1u64, available: dlen }
+        }
+        dst[0u64] = 0x01u8
+        return 1u64
+    }
+
+    let pos: u64 = 0u64
+    let out: u64 = 0u64
+    let ended_on_zero: bool = false
+
+    while pos < n {
+        let rem: u64 = n - pos
+        let limit: u64 = if rem > COBS_MAX_BLOCK { pos + COBS_MAX_BLOCK } else { n }
+        let zero_pos: u64 = std.bytes.find_byte(src, pos, limit, 0u8)
+        let run: u64 = zero_pos - pos
+        let code: u8 = (run + 1u64).to_u8()
+
+        // COBS/R reduction: if this block reaches the exact end of `src` with no trailing
+        // zero (`zero_pos == n` and `run >= 1`) and `src[n - 1] >= code`, store `last` in the
+        // code position and omit the final byte from the output.
+        if zero_pos == n && run > 0u64 {
+            let last_byte: u8 = src[n - 1u64]
+            if last_byte >= code {
+                let copy_len: u64 = run - 1u64
+                let need: u64 = out + 1u64 + copy_len
+                if need > dlen {
+                    fail .DestBufTooSmall { needed: need, available: dlen }
+                }
+                dst[out] = last_byte
+                if copy_len > 0u64 {
+                    let _ = std.slice.copy_bytes(mut dst[out + 1u64..need], src[pos..pos + copy_len])
+                }
+                return need
+            }
+        }
+
+        let need: u64 = out + 1u64 + run
+        if need > dlen {
+            fail .DestBufTooSmall { needed: need, available: dlen }
+        }
+        dst[out] = code
+        if run > 0u64 {
+            let _ = std.slice.copy_bytes(mut dst[out + 1u64..need], src[pos..zero_pos])
+        }
+        out = need
+        if zero_pos < limit {
+            pos = zero_pos + 1u64
+            ended_on_zero = true
+        } else {
+            pos = limit
+            ended_on_zero = false
+        }
+    }
+
+    if ended_on_zero {
+        if out >= dlen {
+            fail .DestBufTooSmall { needed: out + 1u64, available: dlen }
+        }
+        dst[out] = 0x01u8
+        out += 1u64
+    }
+
+    out
+}
+
+/// Decode a COBS/R frame from `src` into `dst`, returning a `DecodeReport`.
+///
+/// Leading `0x00` bytes are skipped and the first terminating `0x00` (if present) ends the frame.
+@overflow(wrap)
+pub fn decode_r(src: [u8], mut dst: [u8]) -> DecodeReport fails { FramingError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .EmptyFrame
+    }
+
+    let start: u64 = 0u64
+    while start < slen && src[start] == 0u8 {
+        start += 1u64
+    }
+    if start == slen {
+        fail .InvalidFrame { decoded_bytes: 0u64 }
+    }
+
+    let end_pos: u64 = std.bytes.find_byte(src, start, slen, 0u8)
+    let parsed_size: u64 = if end_pos < slen { end_pos + 1u64 } else { slen }
+    let dlen: u64 = dst.len()
+
+    let si: u64 = start
+    let di: u64 = 0u64
+    while si < end_pos {
+        let code: u8 = src[si]
+        si += 1u64
+        let rem: u64 = end_pos - si
+        let run: u64 = (code - 1u8).to_u64()
+        if run > rem {
+            // Reduced final block: copy all remaining `rem` bytes and append `code` as final byte.
+            let need: u64 = di + rem + 1u64
+            if need > dlen {
+                fail .DestBufTooSmall { needed: need, available: dlen }
+            }
+            if rem > 0u64 {
+                let _ = std.slice.copy_bytes(mut dst[di..di + rem], src[si..end_pos])
+                di += rem
+            }
+            dst[di] = code
+            di += 1u64
+            si = end_pos
+        } else {
+            if run > 0u64 {
+                if di + run > dlen {
+                    fail .DestBufTooSmall { needed: di + run, available: dlen }
+                }
+                let _ = std.slice.copy_bytes(mut dst[di..di + run], src[si..si + run])
+                si += run
+                di += run
+            }
+            if code != 0xFFu8 && si < end_pos {
+                if di >= dlen {
+                    fail .DestBufTooSmall { needed: di + 1u64, available: dlen }
+                }
+                dst[di] = 0u8
+                di += 1u64
+            }
+        }
+    }
+
+    DecodeReport { parsed_size: parsed_size, frame_size: di }
+}
+
+/// Decode a COBS/R frame in-place, returning both `parsed_size` and `frame_size`.
+@overflow(wrap)
+pub fn decode_r_in_place_report(mut buf: [u8]) -> DecodeReport fails { FramingError } {
+    let blen: u64 = buf.len()
+    if blen == 0u64 {
+        fail .EmptyFrame
+    }
+    let src_end: u64 = std.bytes.find_byte(buf, 0u64, blen, 0u8)
+    let si: u64 = 0u64
+    let di: u64 = 0u64
+
+    while si < src_end {
+        let code: u8 = buf[si]
+        si += 1u64
+        let rem: u64 = src_end - si
+        let run: u64 = (code - 1u8).to_u64()
+        if run > rem {
+            if rem > 0u64 {
+                std.slice.copy_within(mut buf, di, si, rem)
+                di += rem
+            }
+            buf[di] = code
+            di += 1u64
+            si = src_end
+        } else {
+            if run > 0u64 {
+                std.slice.copy_within(mut buf, di, si, run)
+                si += run
+                di += run
+            }
+            if code != 0xFFu8 && si < src_end {
+                buf[di] = 0u8
+                di += 1u64
+            }
+        }
+    }
+
+    DecodeReport { parsed_size: si, frame_size: di }
+}
+
+/// Decode a COBS/R frame in-place, returning the decoded payload length.
+@inline(always)
+pub fn decode_r_in_place(mut buf: [u8]) -> u64 fails { FramingError } {
+    decode_r_in_place_report(mut buf)?.frame_size
+}
+
+/// Encode `src` into a newly allocated `Vec<u8>` using COBS/R.
+pub fn encode_r_vec(src: [u8]) -> Vec<u8> {
+    let cap: u64 = max_encoding_length_r(src.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = (try encode_r(src, mut buf.slice_mut(0u64, cap))).ok() ?? 0u64
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode a COBS/R frame into a newly allocated `Vec<u8>`.
+pub fn decode_r_vec(src: [u8]) -> Vec<u8> fails { FramingError } {
+    if src.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    // COBS/R decoded output is at most `src.len()` bytes (when final byte was folded).
+    let cap: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let rep: DecodeReport = decode_r(src, mut buf.slice_mut(0u64, cap))?
+    buf.truncate(rep.frame_size)
+    std.bytes.Bytes.into_vec(move buf)
+}

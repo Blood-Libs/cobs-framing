@@ -1,0 +1,263 @@
+/// SLIP (Serial Line Internet Protocol, RFC 1055) zero-allocation byte-stuffing codec.
+///
+/// Uses SIMD `std.bytes.find_byte2` + `std.slice.copy_bytes` to bulk-copy unescaped
+/// runs between `END` (`0xC0`) and `ESC` (`0xDB`) octets.
+namespace cobs_framing
+
+/// SLIP frame delimiter byte (`END`).
+pub const SLIP_END: u8 = 0xC0u8
+
+/// SLIP escape prefix byte (`ESC`).
+pub const SLIP_ESC: u8 = 0xDBu8
+
+/// Escaped representation of `SLIP_END` following `SLIP_ESC`.
+pub const SLIP_ESC_END: u8 = 0xDCu8
+
+/// Escaped representation of `SLIP_ESC` following `SLIP_ESC`.
+pub const SLIP_ESC_ESC: u8 = 0xDDu8
+
+/// Worst-case SLIP encoded size (double-END framing: leading `END`, every byte escaped, trailing `END`).
+@inline(always)
+pub fn slip_max_encoding_length(source_len: u64) -> u64 {
+    source_len * 2u64 + 2u64
+}
+
+/// Internal SLIP payload escape pass appending into `dst` starting at `out0`, without leading `END`.
+@overflow(wrap)
+priv fn slip_escape_body(src: [u8], mut dst: [u8], out0: u64) -> u64 fails { FramingError } {
+    let n: u64 = src.len()
+    let dlen: u64 = dst.len()
+    let pos: u64 = 0u64
+    let out: u64 = out0
+
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte2(src, pos, n, SLIP_END, SLIP_ESC)
+        let run: u64 = hit - pos
+        if run > 0u64 {
+            if out + run > dlen {
+                fail .DestBufTooSmall { needed: out + run, available: dlen }
+            }
+            let _ = std.slice.copy_bytes(mut dst[out..out + run], src[pos..hit])
+            out += run
+        }
+        if hit < n {
+            if out + 2u64 > dlen {
+                fail .DestBufTooSmall { needed: out + 2u64, available: dlen }
+            }
+            dst[out] = SLIP_ESC
+            dst[out + 1u64] = if src[hit] == SLIP_END { SLIP_ESC_END } else { SLIP_ESC_ESC }
+            out += 2u64
+            pos = hit + 1u64
+        } else {
+            pos = n
+        }
+    }
+    out
+}
+
+/// Encode `src` as a standard RFC 1055 SLIP frame (escaped payload + trailing `0xC0` `END`).
+pub fn slip_encode(src: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    let out: u64 = slip_escape_body(src, mut dst, 0u64)?
+    if out >= dst.len() {
+        fail .DestBufTooSmall { needed: out + 1u64, available: dst.len() }
+    }
+    dst[out] = SLIP_END
+    out + 1u64
+}
+
+/// Encode `src` as an RFC 1055 double-END SLIP frame (leading `0xC0`, escaped payload, trailing `0xC0`).
+pub fn slip_encode_double_end(src: [u8], mut dst: [u8]) -> u64 fails { FramingError } {
+    if dst.len() < 2u64 {
+        fail .DestBufTooSmall { needed: 2u64, available: dst.len() }
+    }
+    dst[0u64] = SLIP_END
+    let out: u64 = slip_escape_body(src, mut dst, 1u64)?
+    if out >= dst.len() {
+        fail .DestBufTooSmall { needed: out + 1u64, available: dst.len() }
+    }
+    dst[out] = SLIP_END
+    out + 1u64
+}
+
+/// Decode one SLIP frame from `src` into `dst`, returning a `DecodeReport`.
+///
+/// Leading `SLIP_END` (`0xC0`) bytes are skipped; the first `SLIP_END` after payload data
+/// terminates the frame and is included in `DecodeReport.parsed_size`.
+@overflow(wrap)
+pub fn slip_decode(src: [u8], mut dst: [u8]) -> DecodeReport fails { FramingError } {
+    let slen: u64 = src.len()
+    if slen == 0u64 {
+        fail .EmptyFrame
+    }
+    let si: u64 = 0u64
+    while si < slen && src[si] == SLIP_END {
+        si += 1u64
+    }
+    if si == slen {
+        fail .EmptyFrame
+    }
+
+    let dlen: u64 = dst.len()
+    let di: u64 = 0u64
+    while si < slen {
+        let hit: u64 = std.bytes.find_byte2(src, si, slen, SLIP_END, SLIP_ESC)
+        let run: u64 = hit - si
+        if run > 0u64 {
+            if di + run > dlen {
+                fail .DestBufTooSmall { needed: di + run, available: dlen }
+            }
+            let _ = std.slice.copy_bytes(mut dst[di..di + run], src[si..hit])
+            di += run
+        }
+        if hit == slen {
+            si = slen
+            break
+        }
+        let b: u8 = src[hit]
+        if b == SLIP_END {
+            return DecodeReport { parsed_size: hit + 1u64, frame_size: di }
+        }
+        // b == SLIP_ESC
+        if hit + 1u64 >= slen {
+            fail .UnexpectedEnd { at: hit }
+        }
+        let esc_next: u8 = src[hit + 1u64]
+        let decoded: u8 = if esc_next == SLIP_ESC_END {
+            SLIP_END
+        } else if esc_next == SLIP_ESC_ESC {
+            SLIP_ESC
+        } else {
+            fail .InvalidEscape { byte: esc_next, at: hit + 1u64 }
+        }
+        if di >= dlen {
+            fail .DestBufTooSmall { needed: di + 1u64, available: dlen }
+        }
+        dst[di] = decoded
+        di += 1u64
+        si = hit + 2u64
+    }
+
+    DecodeReport { parsed_size: si, frame_size: di }
+}
+
+/// Decode one SLIP frame in-place, returning both `parsed_size` and `frame_size`.
+@overflow(wrap)
+pub fn slip_decode_in_place_report(mut buf: [u8]) -> DecodeReport fails { FramingError } {
+    let blen: u64 = buf.len()
+    if blen == 0u64 {
+        fail .EmptyFrame
+    }
+    let si: u64 = 0u64
+    while si < blen && buf[si] == SLIP_END {
+        si += 1u64
+    }
+    if si == blen {
+        fail .EmptyFrame
+    }
+
+    let di: u64 = 0u64
+    while si < blen {
+        let hit: u64 = std.bytes.find_byte2(buf, si, blen, SLIP_END, SLIP_ESC)
+        let run: u64 = hit - si
+        if run > 0u64 {
+            if di != si {
+                std.slice.copy_within(mut buf, di, si, run)
+            }
+            di += run
+        }
+        if hit == blen {
+            si = blen
+            break
+        }
+        let b: u8 = buf[hit]
+        if b == SLIP_END {
+            return DecodeReport { parsed_size: hit + 1u64, frame_size: di }
+        }
+        if hit + 1u64 >= blen {
+            fail .UnexpectedEnd { at: hit }
+        }
+        let esc_next: u8 = buf[hit + 1u64]
+        let decoded: u8 = if esc_next == SLIP_ESC_END {
+            SLIP_END
+        } else if esc_next == SLIP_ESC_ESC {
+            SLIP_ESC
+        } else {
+            fail .InvalidEscape { byte: esc_next, at: hit + 1u64 }
+        }
+        buf[di] = decoded
+        di += 1u64
+        si = hit + 2u64
+    }
+
+    DecodeReport { parsed_size: si, frame_size: di }
+}
+
+/// Decode one SLIP frame in-place, returning the decoded payload length.
+@inline(always)
+pub fn slip_decode_in_place(mut buf: [u8]) -> u64 fails { FramingError } {
+    slip_decode_in_place_report(mut buf)?.frame_size
+}
+
+/// Encode `src` into a newly allocated `Vec<u8>` using standard SLIP.
+pub fn slip_encode_vec(src: [u8]) -> Vec<u8> {
+    let cap: u64 = slip_max_encoding_length(src.len())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let enc_len: u64 = (try slip_encode(src, mut buf.slice_mut(0u64, cap))).ok() ?? 0u64
+    buf.truncate(enc_len)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode a SLIP frame into a newly allocated `Vec<u8>`.
+pub fn slip_decode_vec(src: [u8]) -> Vec<u8> fails { FramingError } {
+    if src.len() == 0u64 {
+        fail .EmptyFrame
+    }
+    let cap: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let rep: DecodeReport = slip_decode(src, mut buf.slice_mut(0u64, cap))?
+    buf.truncate(rep.frame_size)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Zero-allocation iterator over `SLIP_END`-delimited frames in a contiguous stream.
+@derive(Copy, Eq)
+pub struct SlipFrameIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a new `SlipFrameIter` positioned at offset `0`.
+@inline(always)
+pub fn SlipFrameIter.new(data: [u8]) -> SlipFrameIter {
+    SlipFrameIter { data: data, pos: 0u64 }
+}
+
+/// Return the unconsumed remainder of the stream.
+@inline(always)
+pub fn SlipFrameIter.remaining(it: SlipFrameIter) -> [u8] {
+    it.data[it.pos..it.data.len()]
+}
+
+/// Yield the next non-empty raw SLIP frame slice (without `0xC0` delimiters), or `.None` at EOF.
+pub fn SlipFrameIter.next_raw(mut it: SlipFrameIter) -> Option<[u8]> {
+    let total: u64 = it.data.len()
+    let p: u64 = it.pos
+    while p < total && it.data[p] == SLIP_END {
+        p += 1u64
+    }
+    if p >= total {
+        it.pos = total
+        return .None
+    }
+    let end_pos: u64 = std.bytes.find_byte(it.data, p, total, SLIP_END)
+    let raw: [u8] = it.data[p..end_pos]
+    it.pos = if end_pos < total { end_pos + 1u64 } else { total }
+    .Some(raw)
+}
+
+/// Decode the next SLIP frame in the stream directly into `dst`, returning `.Some(frame_size)`.
+pub fn SlipFrameIter.next_decoded(mut it: SlipFrameIter, mut dst: [u8]) -> Option<u64> fails { FramingError } {
+    let .Some(raw) = it.next_raw() else { return .None }
+    let rep: DecodeReport = slip_decode(raw, mut dst)?
+    .Some(rep.frame_size)
+}

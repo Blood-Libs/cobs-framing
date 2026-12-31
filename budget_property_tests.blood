@@ -1,0 +1,381 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property round-trip
+/// tests, and zero-trap fuzzing suites across COBS, COBS/R, SLIP, HDLC+FCS, and KISS.
+namespace cobs_framing
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_cobs_codecs() -> u64 fails { FramingError } {
+    let src: [u8; 300] = [0u8; 300]
+    let i: u64 = 0u64
+    while i < 300u64 {
+        src[i] = if i % 67u64 == 0u64 { 0u8 } else { ((i * 29u64 + 7u64) & 0xFFu64).to_u8() }
+        i += 1u64
+    }
+    let enc: [u8; 320] = [0u8; 320]
+    let dec: [u8; 320] = [0u8; 320]
+
+    // Standard COBS encode + decode
+    let elen: u64 = encode(src, mut enc)?
+    let rep: DecodeReport = decode(enc[0u64..elen], mut dec)?
+    assert rep.frame_size == 300u64 && std.bytes.eq(dec[0u64..300u64], src)
+
+    // Custom sentinel 0xAA encode + decode
+    let selen: u64 = encode_with_sentinel(src, mut enc, 0xAAu8)?
+    let sdlen: u64 = decode_with_sentinel(enc[0u64..selen], mut dec, 0xAAu8)?
+    assert sdlen == 300u64 && std.bytes.eq(dec[0u64..300u64], src)
+
+    // Sentinel-wrapped encode + decode
+    let wlen: u64 = encode_including_sentinels(src, mut enc)?
+    let wrep: DecodeReport = decode(enc[0u64..wlen], mut dec)?
+    assert wrep.frame_size == 300u64 && wrep.parsed_size == wlen
+
+    // In-place decode (0x00 and 0xAA)
+    let ip_len: u64 = encode(src, mut enc)?
+    let ip_dec: u64 = decode_in_place(mut enc[0u64..ip_len])?
+    assert ip_dec == 300u64 && std.bytes.eq(enc[0u64..300u64], src)
+
+    let sip_len: u64 = encode_with_sentinel(src, mut enc, 0xAAu8)?
+    let sip_dec: u64 = decode_in_place_with_sentinel(mut enc[0u64..sip_len], 0xAAu8)?
+    assert sip_dec == 300u64 && std.bytes.eq(enc[0u64..300u64], src)
+
+    elen + selen + wlen + ip_dec + sip_dec
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_cobs_streaming_and_iter() -> u64 fails { FramingError } {
+    let p1: [u8; 40] = [0x11u8; 40]
+    let p2: [u8; 25] = [0x22u8; 25]
+    p1[12u64] = 0u8
+    p2[0u64] = 0u8
+    p2[24u64] = 0u8
+
+    let stream: [u8; 128] = [0u8; 128]
+    let enc: CobsEncoder = CobsEncoder.new()
+    enc.push(p1[0u64..15u64], mut stream)?
+    enc.push(p1[15u64..40u64], mut stream)?
+    let l1: u64 = enc.finalize(mut stream)?
+    stream[l1] = 0u8
+
+    enc.reset()
+    let l2: u64 = encode(p2, mut stream[l1 + 1u64..128u64])?
+    stream[l1 + 1u64 + l2] = 0u8
+    let total: u64 = l1 + 1u64 + l2 + 1u64
+
+    // Streaming CobsDecoder
+    let out: [u8; 64] = [0u8; 64]
+    let dec: CobsDecoder = CobsDecoder.new()
+    let .Some(r1) = dec.push(stream[0u64..total], mut out)? else { fail .EmptyFrame }
+    assert r1.frame_size == 40u64 && std.bytes.eq(out[0u64..40u64], p1)
+    let .Some(r2) = dec.push(stream[r1.parsed_size..total], mut out)? else { fail .EmptyFrame }
+    assert r2.frame_size == 25u64 && std.bytes.eq(out[0u64..25u64], p2)
+
+    // CobsFrameIter
+    let it: CobsFrameIter = CobsFrameIter.new(stream[0u64..total])
+    let count: u64 = 0u64
+    let sum: u64 = 0u64
+    loop {
+        let .Some(n) = it.next_decoded(mut out)? else { break }
+        count += 1u64
+        sum += n
+    }
+    assert count == 2u64 && sum == 65u64
+    sum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_cobsr() -> u64 fails { FramingError } {
+    let src: [u8; 254] = [0u8; 254]
+    let i: u64 = 0u64
+    while i < 254u64 {
+        src[i] = (i + 2u64).to_u8()
+        i += 1u64
+    }
+    let enc: [u8; 260] = [0u8; 260]
+    let dec: [u8; 260] = [0u8; 260]
+    let elen: u64 = encode_r(src, mut enc)?
+    assert elen == 254u64
+    let rep: DecodeReport = decode_r(enc[0u64..elen], mut dec)?
+    assert rep.frame_size == 254u64 && std.bytes.eq(dec[0u64..254u64], src)
+    let ip: u64 = decode_r_in_place(mut enc[0u64..elen])?
+    assert ip == 254u64 && std.bytes.eq(enc[0u64..254u64], src)
+    elen + ip
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_slip() -> u64 fails { FramingError } {
+    let src: [u8; 48] = [0x33u8; 48]
+    src[5u64] = SLIP_END
+    src[20u64] = SLIP_ESC
+    src[47u64] = SLIP_END
+
+    let enc: [u8; 128] = [0u8; 128]
+    let dec: [u8; 64] = [0u8; 64]
+    let l1: u64 = slip_encode(src, mut enc)?
+    let rep: DecodeReport = slip_decode(enc[0u64..l1], mut dec)?
+    assert rep.frame_size == 48u64 && std.bytes.eq(dec[0u64..48u64], src)
+
+    let l2: u64 = slip_encode_double_end(src, mut enc)?
+    let it: SlipFrameIter = SlipFrameIter.new(enc[0u64..l2])
+    let .Some(n) = it.next_decoded(mut dec)? else { fail .EmptyFrame }
+    assert n == 48u64 && std.bytes.eq(dec[0u64..48u64], src)
+
+    let ip: u64 = slip_decode_in_place(mut enc[0u64..l2])?
+    assert ip == 48u64 && std.bytes.eq(enc[0u64..48u64], src)
+    l1 + l2 + ip
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_hdlc_with_fcs() -> u64 fails { FramingError } {
+    let src: [u8; 64] = [0x5Au8; 64]
+    src[0u64] = HDLC_FLAG
+    src[17u64] = HDLC_ESC
+    src[63u64] = HDLC_FLAG
+
+    let enc: [u8; 160] = [0u8; 160]
+    let dec: [u8; 64] = [0u8; 64]
+    let l1: u64 = hdlc_encode(src, mut enc)?
+    let r1: DecodeReport = hdlc_decode(enc[0u64..l1], mut dec)?
+    assert r1.frame_size == 64u64 && std.bytes.eq(dec, src)
+
+    let l2: u64 = hdlc_encode_with_fcs(src, mut enc)?
+    let r2: DecodeReport = hdlc_decode_with_fcs(enc[0u64..l2], mut dec)?
+    assert r2.frame_size == 64u64 && std.bytes.eq(dec, src)
+
+    let it: HdlcFrameIter = HdlcFrameIter.new(enc[0u64..l2])
+    let .Some(n) = it.next_decoded_with_fcs(mut dec)? else { fail .EmptyFrame }
+    assert n == 64u64 && std.bytes.eq(dec, src)
+    l1 + l2 + n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_kiss() -> u64 fails { FramingError } {
+    let payload: [u8; 32] = [0x77u8; 32]
+    payload[3u64] = KISS_FEND
+    payload[19u64] = KISS_FESC
+
+    let enc: [u8; 100] = [0u8; 100]
+    let dec: [u8; 32] = [0u8; 32]
+    let l1: u64 = kiss_encode(0x0Cu8, 0x00u8, payload, mut enc)?
+    let rep: KissDecodeReport = kiss_decode(enc[0u64..l1], mut dec)?
+    assert rep.header == KissHeader { port: 0x0Cu8, command: 0x00u8 }
+    assert rep.frame_size == 32u64 && std.bytes.eq(dec, payload)
+
+    let it: KissFrameIter = KissFrameIter.new(enc[0u64..l1])
+    let .Some(r2) = it.next_decoded(mut dec)? else { fail .EmptyFrame }
+    assert r2.frame_size == 32u64 && std.bytes.eq(dec, payload)
+    l1 + r2.frame_size
+}
+
+test "budget_zero_alloc_cobs_encode_decode_sentinel_inplace" {
+    assert proof_zero_alloc_cobs_codecs()? > 0u64
+}
+
+test "budget_zero_alloc_cobs_streaming_and_iter" {
+    assert proof_zero_alloc_cobs_streaming_and_iter()? == 65u64
+}
+
+test "budget_zero_alloc_cobsr" {
+    assert proof_zero_alloc_cobsr()? == 508u64
+}
+
+test "budget_zero_alloc_slip" {
+    assert proof_zero_alloc_slip()? > 0u64
+}
+
+test "budget_zero_alloc_hdlc_with_fcs" {
+    assert proof_zero_alloc_hdlc_with_fcs()? > 0u64
+}
+
+test "budget_zero_alloc_kiss" {
+    assert proof_zero_alloc_kiss()? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let len: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        // Bias slightly toward special delimiter bytes (0x00, 0x7D, 0x7E, 0xAA, 0xC0, 0xDB, 0xFF)
+        let mode: u64 = t.pick(10u64)
+        let b: u8 = if mode == 0u64 {
+            0x00u8
+        } else if mode == 1u64 {
+            let specials: [u8; 6] = [0x7Du8, 0x7Eu8, 0xAAu8, 0xC0u8, 0xDBu8, 0xFFu8]
+            specials[t.pick(6u64)]
+        } else {
+            t.pick(256u64).to_u8()
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+test "property_cobs_arbitrary_sentinel_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: Vec<u8> = tape_bytes(mut t, 310u64)
+    let sent: u8 = t.pick(256u64).to_u8()
+    let sl: [u8] = src.view_of()
+
+    let enc: [u8; 360] = [0u8; 360]
+    let dec: [u8; 360] = [0u8; 360]
+
+    // 1. Standard COBS block encode + decode + streaming equivalence
+    let elen: u64 = encode(sl, mut enc)?
+    assert elen <= max_encoding_length(sl.len())
+    assert std.bytes.find_byte(enc[0u64..elen], 0u64, elen, 0u8) == elen
+    let rep: DecodeReport = decode(enc[0u64..elen], mut dec)?
+    assert rep.frame_size == sl.len() && rep.parsed_size == elen
+    assert std.bytes.eq(dec[0u64..rep.frame_size], sl)
+
+    // Streaming encoder must match block encoder byte-for-byte
+    let s_enc: [u8; 360] = [0u8; 360]
+    let se: CobsEncoder = CobsEncoder.new()
+    let split: u64 = if sl.len() > 0u64 { t.pick(sl.len() + 1u64) } else { 0u64 }
+    se.push(sl[0u64..split], mut s_enc)?
+    se.push(sl[split..sl.len()], mut s_enc)?
+    let slen: u64 = se.finalize(mut s_enc)?
+    assert slen == elen && std.bytes.eq(s_enc[0u64..slen], enc[0u64..elen])
+
+    // 2. Arbitrary sentinel encode + decode + in-place
+    let xlen: u64 = encode_with_sentinel(sl, mut enc, sent)?
+    assert xlen == elen
+    assert std.bytes.find_byte(enc[0u64..xlen], 0u64, xlen, sent) == xlen
+    let xdlen: u64 = decode_with_sentinel(enc[0u64..xlen], mut dec, sent)?
+    assert xdlen == sl.len() && std.bytes.eq(dec[0u64..xdlen], sl)
+
+    let ip_len: u64 = decode_in_place_with_sentinel(mut enc[0u64..xlen], sent)?
+    assert ip_len == sl.len() && std.bytes.eq(enc[0u64..ip_len], sl)
+}
+
+test "property_cobsr_roundtrip_and_overhead_bound" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: Vec<u8> = tape_bytes(mut t, 310u64)
+    let sl: [u8] = src.view_of()
+
+    let cobs_enc: [u8; 360] = [0u8; 360]
+    let r_enc: [u8; 360] = [0u8; 360]
+    let dec: [u8; 360] = [0u8; 360]
+
+    let clen: u64 = encode(sl, mut cobs_enc)?
+    let rlen: u64 = encode_r(sl, mut r_enc)?
+    // COBS/R is NEVER larger than standard COBS and contains no 0x00 sentinel
+    assert rlen <= clen
+    assert std.bytes.find_byte(r_enc[0u64..rlen], 0u64, rlen, 0u8) == rlen
+
+    let rep: DecodeReport = decode_r(r_enc[0u64..rlen], mut dec)?
+    assert rep.frame_size == sl.len() && rep.parsed_size == rlen
+    assert std.bytes.eq(dec[0u64..rep.frame_size], sl)
+
+    let ip_len: u64 = decode_r_in_place(mut r_enc[0u64..rlen])?
+    assert ip_len == sl.len() && std.bytes.eq(r_enc[0u64..ip_len], sl)
+}
+
+test "property_slip_hdlc_kiss_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: Vec<u8> = tape_bytes(mut t, 180u64)
+    let sl: [u8] = src.view_of()
+    let enc: [u8; 420] = [0u8; 420]
+    let dec: [u8; 200] = [0u8; 200]
+
+    // SLIP (skip empty payload since bare END is delimiter)
+    if sl.len() > 0u64 {
+        let slen: u64 = slip_encode_double_end(sl, mut enc)?
+        let srep: DecodeReport = slip_decode(enc[0u64..slen], mut dec)?
+        assert srep.frame_size == sl.len() && std.bytes.eq(dec[0u64..srep.frame_size], sl)
+        let sip: u64 = slip_decode_in_place(mut enc[0u64..slen])?
+        assert sip == sl.len() && std.bytes.eq(enc[0u64..sip], sl)
+    }
+
+    // HDLC + CRC-16/X-25 FCS (works for all lengths including 0!)
+    let hlen: u64 = hdlc_encode_with_fcs(sl, mut enc)?
+    let hrep: DecodeReport = hdlc_decode_with_fcs(enc[0u64..hlen], mut dec)?
+    assert hrep.frame_size == sl.len() && hrep.parsed_size == hlen
+    assert std.bytes.eq(dec[0u64..hrep.frame_size], sl)
+
+    // KISS across arbitrary 4-bit port & 4-bit command (including 0xC0 & 0xDB headers!)
+    let port: u8 = t.pick(16u64).to_u8()
+    let cmd: u8 = t.pick(16u64).to_u8()
+    let klen: u64 = kiss_encode(port, cmd, sl, mut enc)?
+    let krep: KissDecodeReport = kiss_decode(enc[0u64..klen], mut dec)?
+    assert krep.header.port == port && krep.header.command == cmd
+    assert krep.frame_size == sl.len() && krep.parsed_size == klen
+    assert std.bytes.eq(dec[0u64..krep.frame_size], sl)
+}
+
+test "fuzz_arbitrary_bytes_all_protocols_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_bytes(mut t, 140u64)
+    let sl: [u8] = raw.view_of()
+    let dst: [u8; 160] = [0u8; 160]
+    let sent: u8 = t.pick(256u64).to_u8()
+
+    let _ = try decode(sl, mut dst)
+    let _ = try decode_with_sentinel(sl, mut dst, sent)
+    let _ = try decode_r(sl, mut dst)
+    let _ = try slip_decode(sl, mut dst)
+    let _ = try hdlc_decode(sl, mut dst)
+    let _ = try hdlc_decode_with_fcs(sl, mut dst)
+    let _ = try kiss_decode(sl, mut dst)
+
+    // In-place decoders on mutable copy
+    let mut_copy: Vec<u8> = raw.clone()
+    let n: u64 = mut_copy.len()
+    let _ = try decode_in_place(mut mut_copy.slice_mut(0u64, n))
+    let mut_copy2: Vec<u8> = raw.clone()
+    let _ = try decode_r_in_place(mut mut_copy2.slice_mut(0u64, n))
+    let mut_copy3: Vec<u8> = raw.clone()
+    let _ = try slip_decode_in_place(mut mut_copy3.slice_mut(0u64, n))
+
+    // Streaming iterators bounded walk
+    let cit: CobsFrameIter = CobsFrameIter.with_sentinel(sl, sent)
+    let steps: u64 = 0u64
+    while steps < 16u64 {
+        if (try cit.next_decoded(mut dst)) is .Ok(.Some(_)) {
+            steps += 1u64
+        } else {
+            break
+        }
+    }
+    let sit: SlipFrameIter = SlipFrameIter.new(sl)
+    let _ = try sit.next_decoded(mut dst)
+    let hit: HdlcFrameIter = HdlcFrameIter.new(sl)
+    let _ = try hit.next_decoded_with_fcs(mut dst)
+    let kit: KissFrameIter = KissFrameIter.new(sl)
+    let _ = try kit.next_decoded(mut dst)
+    assert steps <= 16u64
+}
+
+test "fuzz_mutated_frames_all_protocols_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let payload: Vec<u8> = tape_bytes(mut t, 96u64)
+    let enc_cobs: Vec<u8> = encode_including_sentinels_vec(payload.view_of())
+    let enc_hdlc: Vec<u8> = hdlc_encode_with_fcs_vec(payload.view_of())
+    let enc_kiss: Vec<u8> = kiss_encode_vec(3u8, KISS_CMD_DATA, payload.view_of())?
+
+    // Randomly flip bytes and truncate each encoded frame
+    let dst: [u8; 160] = [0u8; 160]
+    let c_idx: u64 = t.pick(enc_cobs.len())
+    enc_cobs[c_idx] = t.pick(256u64).to_u8()
+    let c_cut: u64 = t.pick(enc_cobs.len() + 1u64)
+    let _ = try decode(enc_cobs.view_of()[0u64..c_cut], mut dst)
+
+    let h_idx: u64 = t.pick(enc_hdlc.len())
+    enc_hdlc[h_idx] = t.pick(256u64).to_u8()
+    let h_cut: u64 = t.pick(enc_hdlc.len() + 1u64)
+    let _ = try hdlc_decode_with_fcs(enc_hdlc.view_of()[0u64..h_cut], mut dst)
+
+    let k_idx: u64 = t.pick(enc_kiss.len())
+    enc_kiss[k_idx] = t.pick(256u64).to_u8()
+    let k_cut: u64 = t.pick(enc_kiss.len() + 1u64)
+    let _ = try kiss_decode(enc_kiss.view_of()[0u64..k_cut], mut dst)
+
+    assert c_cut <= enc_cobs.len() && h_cut <= enc_hdlc.len() && k_cut <= enc_kiss.len()
+}
