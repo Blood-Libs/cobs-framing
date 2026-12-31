@@ -125,6 +125,27 @@ loop {
   default `0x7E`/`0x7D` escape set; optional PPP Async-Control-Character-Map (ACCM) escaping
   of arbitrary `< 0x20` control bytes and 32-bit FCS-32 are not included in `v0.1.0`.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cobs` 0.5.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`10027224859871429373`), ABBA interleaving, and `5×` liveness gates. Full harness and all 246 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 246-cobs-framing Benchmark Workload (COBS Serial Packet Framing)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.920 ms/call | 1.187 ms/call | **Blood 1.29× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1904 KiB | 2416 KiB | -21% |
+| **Native ELF binary** (stripped release) | 149.8 KiB | 302.0 KiB | -50% |
+| **Release build time** (cold) | 2.0s | 3.7s | 1.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.010 ms/call | 1.391 ms/call | **Blood 1.38× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 11.8 KiB / **4.3 KiB** | 21.7 KiB / 9.0 KiB | -52% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 8.2 KiB / **3.7 KiB** | 18.0 KiB / 8.3 KiB | -56% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0` (0.83s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.29× faster natively** (`0.920 ms` vs `1.187 ms`) and **Blood is 1.38× faster in WASM32** (-56% `Oz` gz), with `0 unsafe`, `caps: []`, -50% native ELF, and -21% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
