@@ -1,0 +1,27 @@
+# cobs-framing (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep embedded serial packet framing codec: SIMD COBS, COBS/R, SLIP (RFC 1055), HDLC/PPP (RFC 1662 + CRC-16/X-25) & KISS with zero-alloc streaming encoders/decoders
+
+- Version: v0.1.0
+- Package name: cobs_framing
+- Install: `blood pkg add github:Blood-Libs/cobs-framing@v0.1.0 --name cobs_framing`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Compression & Archives
+- Repository: https://github.com/Blood-Libs/cobs-framing
+- Docs: https://blood-libs.github.io/cobs-framing/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.920 ms vs Rust 1.187 ms (1.29x Rust/Blood)
+- WASM32: Blood 1.010 ms vs Rust 1.391 ms
+- Native ELF: Blood 149.8 KiB vs Rust 302.0 KiB (-50%)
+- Peak RSS: Blood 1904 KiB vs Rust 2416 KiB (-21%)
+
+## Modules (6 source files, 3429 LOC, 49 pub fn)
+- `cobs.blood` (922 LOC, 16 pub fn, 10 pub types)
+- `cobsr.blood` (219 LOC, 7 pub fn, 0 pub types)
+- `error.blood` (47 LOC, 0 pub fn, 2 pub types)
+- `hdlc.blood` (397 LOC, 13 pub fn, 6 pub types)
+- `kiss.blood` (321 LOC, 5 pub fn, 15 pub types)
+- `slip.blood` (263 LOC, 8 pub fn, 5 pub types)
