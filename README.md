@@ -1,8 +1,18 @@
 # `cobs_framing` — Pure Blood Zero-Alloc COBS, COBS/R, SLIP, HDLC/PPP & KISS Framing Suite
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cobs-framing@v0.1.0 --name cobs_framing` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/cobs-framing/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/cobs-framing/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/cobs-framing@v0.1.0 --name cobs_framing`
+> **Docs & Benchmarks:** [blood-libs.github.io/cobs-framing/](https://blood-libs.github.io/cobs-framing/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.920 ms | 1.187 ms | **Blood 1.29× faster** |
+| WASM32 `Oz` gz | 3.7 KiB | 8.3 KiB | -56% |
+| Native ELF / RSS | 149.8 KiB / 1904 KiB | 302.0 KiB / 2416 KiB | -50% ELF |
+| LLVM Tests | 50/50 passed (0.83s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, SIMD-accelerated, zero-allocation embedded serial packet framing library in pure
 **Blood `v0.0.26`**, providing **100% wire parity with `cobs 0.5.1`** (`jamesmunns/cobs.rs`)
